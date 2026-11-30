@@ -60,7 +60,7 @@ The child returns this shape and then stops.
 - Next: stay|deepen|try-alt-seed `/other`
 ```
 
-Minimum fields: Query, Seed, Fit, Pack hops/nodes/tokens, Lead nodes
+For a completed pack, include Query, observed Seed, Fit, Pack hops/nodes/tokens, Lead nodes
 (5-8, or fewer if the pack is smaller), Open gaps, Next.
 
 Engine is optional. Omit it when the child only ran `sbc_common.py pack`.
@@ -107,13 +107,34 @@ into the parent.
 
 Core does not ship those agents. Enable the pack that owns the nouns.
 
+## Answer a question about a count
+
+The child uses the subject and the unit actually asked for. For a Core
+lookup, run the following command in the selected bundle. For an RKC
+lookup, delegate to the research retriever and use its archive-backed
+card. Keep the question and the selected bundle fixed on a retry.
+
+```sh
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sbc_recall.py" --root "$bundle" --subject "$subject" --unit "$unit"
+```
+
+The command returns a sentence from a source body and its numbered
+citation, or a low-Fit abstention. Check that the sentence answers the
+specific question, including its action and qualifiers. If the evidence
+concerns another action, time or entity, abstain and return low/deepen.
+Relay the supported sentence, exact citation, Fit, Next, and observed
+pack totals verbatim. A permitted follow-up can search more deeply in
+the same bundle. If it still misses, report the abstention. If the
+child or its tools fail, say the count is unverified and omit pack
+totals. Never fill in a seed, source, or count from an example.
+
 ## Child CLI
 
 Preferred child flags:
 
 ```bash
 python3 scripts/sbc_common.py pack --bundle "${SECOND_BRAIN_ROOT:-knowledge}" \
-  --root "/concepts/northstar-concept.md" --tiny --summary
+  --root "$seed" --tiny --summary
 ```
 
 `--tiny` is 1 hop and 8 nodes. `--summary` prints compact markdown.

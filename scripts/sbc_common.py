@@ -412,33 +412,13 @@ def render_context_pack(root: str, included: list[str], concepts: dict, hops: in
     return "\n".join(lines)
 
 
-def cmd_pack(args) -> int:
-    bundle = Path(args.bundle or os.environ.get("SECOND_BRAIN_ROOT") or "knowledge")
-    overlay = Path(args.overlay) if getattr(args, "overlay", "") else None
-    concepts = merge_overlay(bundle, overlay) if overlay else {c["path"]: c for c in iter_concepts(bundle)}
-    root = args.root
-    if not root.startswith("/"):
-        matches = [
-            p
-            for p, c in concepts.items()
-            if c["meta"].get("title", "").lower() == root.lower()
-            or p.endswith("/" + root + ".md")
-            or p.endswith(root + ".md")
-        ]
-        if not matches:
-            print(json.dumps({"error": f"root not found: {root}"}))
-            return 1
-        root = matches[0]
-    tiny = bool(getattr(args, "tiny", False))
-    if tiny:
-        hops = TINY_HOPS
-        max_nodes = TINY_MAX_NODES
-    else:
-        hops = int(args.hops)
-        max_nodes = int(args.max_nodes)
-    summary = bool(getattr(args, "summary", False))
-    window, budget = resolve_pack_budget(args)
+def render_with_count(render, root, included, concepts, hops, budget):
+    draft = render(root, included, concepts, hops, 0, budget)
+    reported = estimate_tokens(draft)
+    return render(root, included, concepts, hops, reported, budget), reported
 
+
+def pack_paths(root, concepts, hops, max_nodes):
     def neighbors(path: str):
         c = concepts.get(path)
         if not c:
@@ -467,11 +447,43 @@ def cmd_pack(args) -> int:
                 if n not in seen:
                     frontier.append((n, d + 1))
 
+    return included
+
+
+def cmd_pack(args) -> int:
+    bundle = Path(args.bundle or os.environ.get("SECOND_BRAIN_ROOT") or "knowledge")
+    overlay = Path(args.overlay) if getattr(args, "overlay", "") else None
+    concepts = merge_overlay(bundle, overlay) if overlay else {c["path"]: c for c in iter_concepts(bundle)}
+    root = args.root
+    if not root.startswith("/"):
+        matches = [
+            p
+            for p, c in concepts.items()
+            if c["meta"].get("title", "").lower() == root.lower()
+            or p.endswith("/" + root + ".md")
+            or p.endswith(root + ".md")
+        ]
+        if not matches:
+            print(json.dumps({"error": f"root not found: {root}"}))
+            return 1
+        root = matches[0]
+    if root not in concepts:
+        print(json.dumps({"error": f"root not found: {root}"}))
+        return 1
+    tiny = bool(getattr(args, "tiny", False))
+    if tiny:
+        hops = TINY_HOPS
+        max_nodes = TINY_MAX_NODES
+    else:
+        hops = int(args.hops)
+        max_nodes = int(args.max_nodes)
+    summary = bool(getattr(args, "summary", False))
+    window, budget = resolve_pack_budget(args)
+
+    included = pack_paths(root, concepts, hops, max_nodes)
+
     render = render_pack_summary if summary else render_context_pack
-    # First pass: render with placeholder token line, then re-render with the count.
-    draft = render(root, included, concepts, hops, 0, budget)
-    tokens = estimate_tokens(draft)
-    text = render(root, included, concepts, hops, tokens, budget)
+    text, _ = render_with_count(render, root, included, concepts, hops, budget)
     tokens = estimate_tokens(text)
     if tokens > budget:
         print(
