@@ -28,16 +28,41 @@ card only. Fan out in parallel when the question crosses planes.
 
 Do not move those agents into core.
 
+For every factual answer, carry its verified source path and numbered
+line, Fit, Next and the last successful pack's totals into the final
+answer unchanged. If no source answers the question, report the gap
+with low Fit. Report only observed nodes and totals.
+
+## Answer a question about a count
+
+The child uses the subject and the unit actually asked for. For a Core
+lookup, run the following command in the selected bundle. For an RKC
+lookup, delegate to the research retriever and use its archive-backed
+card. Keep the question and the selected bundle fixed on a retry.
+
+```sh
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sbc_recall.py" --root "$bundle" --subject "$subject" --unit "$unit"
+```
+
+The command returns a sentence from a source body and its numbered
+citation, or a low-Fit abstention. Check that the sentence answers the
+specific question, including its action and qualifiers. If the evidence
+concerns another action, time or entity, abstain and return low/deepen.
+Relay the supported sentence, exact citation, Fit, Next, and observed
+pack totals verbatim. A permitted follow-up can search more deeply in
+the same bundle. If it still misses, report the abstention. If the
+child or its tools fail, say the count is unverified and omit pack
+totals. Never fill in a seed, source, or count from an example.
+
 ## Core-owned concepts
 
 For Concept, ContextPack, TypedEdge, AgentIdentity, or WriteEvent
-only, spawn a short-lived child Task (host equivalent). The child
-runs:
+only, spawn a short-lived child Task (host equivalent). The child resolves an existing seed in the chosen bundle, then runs:
 
 ```bash
 python3 "${CLAUDE_PLUGIN_ROOT}/scripts/sbc_common.py" pack \
   --bundle "${SECOND_BRAIN_ROOT:-knowledge}" \
-  --root "/concepts/example.md" \
+  --root "$seed" \
   --tiny --summary
 ```
 
