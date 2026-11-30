@@ -28,6 +28,11 @@ card only. Fan out in parallel when the question crosses planes.
 
 Do not move those agents into core.
 
+For every factual answer, carry its verified source path and numbered
+line, Fit, Next and the last successful pack's totals into the final
+answer unchanged. If no source answers the question, report the gap
+with low Fit. Report only observed nodes and totals.
+
 ## Answer a question about a count
 
 The child uses the subject and the unit actually asked for. For a Core
