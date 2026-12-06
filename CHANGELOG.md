@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Frontmatter key policy (planning-board#371, OKF v0.3 section 4.1): a new
+  non-OKF key is named `x-<project>-<name>`. `docs/EXTENSION-KEYS.md` states
+  the rule, `schemas/okf-concepts/extension-keys.json` lists OKF keys,
+  registered prefixes, and 91 grandfathered keys with their owners, and
+  `scripts/sbc_extension_keys.py check` fails on a new unprefixed key in a
+  schema or bundle. No key is renamed.
+
+
 ## 0.3.8
 
 - Query-time retrieval contract: `docs/RETRIEVAL.md` plus parent skill
