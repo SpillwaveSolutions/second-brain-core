@@ -93,6 +93,15 @@ def test_colon_author_fails_loudly_then_repairs():
         assert r.returncode == 2, r.stdout + r.stderr
         assert "repair-frontmatter" in r.stdout and "Traceback" not in r.stderr, r.stdout + r.stderr
 
+        # An invalid plain author has no way to distinguish a literal hash
+        # from the maintainer's annotation. Leave the entire file for review.
+        r = run("repair-frontmatter", "--bundle", str(bundle))
+        assert r.returncode == 1 and "ambiguous # in author" in r.stdout, r.stdout
+        assert dest.read_bytes() == original.encode("utf-8")
+        # Once the maintainer moves the comment to its own line, the author
+        # is unambiguous. Preserve the standalone comment and all formatting.
+        original = original.replace("  # legacy actor string", "\r\n# legacy actor string")
+        dest.write_bytes(original.encode("utf-8"))
         r = run("repair-frontmatter", "--bundle", str(bundle), "--dry-run")
         assert r.returncode == 0, r.stdout + r.stderr
         assert dest.read_bytes() == original.encode("utf-8")
@@ -100,7 +109,7 @@ def test_colon_author_fails_loudly_then_repairs():
         assert r.returncode == 0, r.stdout + r.stderr
         repaired = dest.read_bytes().decode("utf-8")
         assert repaired == original.replace(
-            "Grok Bot: Second Brain Core  #", '"Grok Bot: Second Brain Core"  #'
+            "Grok Bot: Second Brain Core", '"Grok Bot: Second Brain Core"'
         ), repaired
 
         r = run("validate", "--bundle", str(bundle))

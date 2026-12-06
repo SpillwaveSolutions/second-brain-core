@@ -38,6 +38,18 @@ any repairs in the bundle's owned session before enabling strict validation.
 python3 scripts/sbc_common.py repair-frontmatter --bundle PATH --dry-run
 ```
 
+Review the `unrepaired` entries even if other files are repairable. The
+legacy CLI emitted string tags such as `off` and `007` without quotes.
+Core uses their source spelling during repair. For an ambiguous ` #` suffix,
+it checks the default title heading or the generated WriteEvent actor line.
+If neither establishes the intended value, the command leaves that file intact
+and exits nonzero. The bundle owner can quote the intended string, keep any
+actual comment outside the quotes, and rerun the dry-run.
+
+A write persists the concept and its audit event before the post-write hook
+validates the bundle. A later validation or pack failure on a legacy file
+leaves those writes on disk. Check the write receipt before retrying.
+
 ## Nouns this plugin may write
 
 | Type | Meaning |
