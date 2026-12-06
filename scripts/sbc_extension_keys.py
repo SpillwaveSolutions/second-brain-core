@@ -55,7 +55,11 @@ def schema_keys(root: Path):
 
 
 def bundle_keys(root: Path):
-    import yaml
+    """Yield (key, file); yield (None, message) for a file whose frontmatter cannot be read."""
+    try:
+        import yaml
+    except ImportError:
+        raise SystemExit("sbc_extension_keys: --bundle needs PyYAML (pip install pyyaml)")
 
     for f in sorted(root.rglob("*.md")):
         text = f.read_text(encoding="utf-8")
@@ -64,7 +68,8 @@ def bundle_keys(root: Path):
         try:
             meta = yaml.safe_load(text.split("---", 2)[1])
         except yaml.YAMLError:
-            continue  # validate reports this; the key policy cannot read the file
+            yield None, f"{f}: frontmatter is not valid YAML, so its keys were not checked"
+            continue
         if isinstance(meta, dict):
             for key in meta:
                 yield str(key), str(f)
@@ -77,6 +82,9 @@ def check(schemas: list[Path], bundles: list[Path], policy: dict) -> tuple[list[
     sources = [schema_keys(s) for s in schemas] + [bundle_keys(b) for b in bundles]
     for gen in sources:
         for key, where in gen:
+            if key is None:
+                warnings.append(where)
+                continue
             if (key, where) in seen:
                 continue
             seen.add((key, where))

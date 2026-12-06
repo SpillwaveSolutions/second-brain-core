@@ -1,0 +1,23 @@
+name: extension-keys
+
+# Frontmatter key policy (planning-board#371): a new non-OKF key must use a
+# registered x-<project>- prefix. See docs/EXTENSION-KEYS.md.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  extension-keys:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: pip install pyyaml
+      - name: Policy tests
+        run: python3 tests/test_extension_keys.py
+      - name: Check schemas and sample-knowledge
+        run: python3 scripts/sbc_extension_keys.py check --bundle sample-knowledge
