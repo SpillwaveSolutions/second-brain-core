@@ -3,7 +3,7 @@ type: AgentIdentity
 title: Northstar Agent Identity
 status: active
 timestamp: 2026-08-15T21:00:00Z
-author: Grok Bot: Second Brain Core
+author: "Grok Bot: Second Brain Core"
 tags:
   - sample
   - northstar

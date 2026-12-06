@@ -58,25 +58,69 @@ def git(cwd, *args):
     )
 
 
-def test_colon_author_parses_when_yaml_installed():
-    """Sample-style authors contain a colon. PyYAML rejects that unless we fall back."""
+def test_colon_author_fails_loudly_then_repairs():
+    """An unquoted colon value is invalid YAML (OKF v0.3 E002, planning-board#363).
+
+    validate reports it instead of hiding it behind a fallback parser, the
+    repair command quotes the value and nothing else, and then every reader
+    works again.
+    """
     with tempfile.TemporaryDirectory() as td:
         bundle = Path(td) / "knowledge"
         run("init-bundle", "--bundle", str(bundle), "--title", "Colon", "--catalogs", "concepts")
         dest = bundle / "concepts" / "colon-author.md"
-        dest.write_text(
+        original = (
             "---\n"
             "type: Concept\n"
             "title: Colon Author\n"
             "author: Grok Bot: Second Brain Core\n"
-            "---\n\n# Colon Author\n",
-            encoding="utf-8",
+            "---\n\n# Colon Author\n"
         )
+        dest.write_text(original, encoding="utf-8")
+        r = run("validate", "--bundle", str(bundle))
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert "colon-author.md: invalid YAML at line 4" in r.stdout, r.stdout
+        r = run("pack", "--bundle", str(bundle), "--root", "Colon Author", "--summary")
+        assert r.returncode == 2, r.stdout + r.stderr
+        assert "repair-frontmatter" in r.stdout, r.stdout
+
+        r = run("repair-frontmatter", "--bundle", str(bundle), "--dry-run")
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert dest.read_text(encoding="utf-8") == original
+        r = run("repair-frontmatter", "--bundle", str(bundle))
+        assert r.returncode == 0, r.stdout + r.stderr
+        repaired = dest.read_text(encoding="utf-8")
+        assert repaired == original.replace(
+            "author: Grok Bot: Second Brain Core", 'author: "Grok Bot: Second Brain Core"'
+        ), repaired
+
         r = run("validate", "--bundle", str(bundle))
         assert r.returncode == 0, r.stdout + r.stderr
         r = run("pack", "--bundle", str(bundle), "--root", "Colon Author", "--summary")
         assert r.returncode == 0, r.stdout + r.stderr
         assert "## Pack summary" in r.stdout
+
+
+def test_write_quotes_colon_author_and_tricky_title():
+    """The writer itself never produces E002 again."""
+    import yaml
+
+    with tempfile.TemporaryDirectory() as td:
+        bundle = Path(td) / "knowledge"
+        run("init-bundle", "--bundle", str(bundle), "--title", "Quotes", "--catalogs", "concepts")
+        title = "- Draft: plan #2 for Q1"
+        r = run(
+            "write", "--bundle", str(bundle), "--type", "Concept", "--title", title,
+            "--slug", "tricky", "--author", "grok-bot/second-brain-core",
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+        text = (bundle / "concepts" / "tricky.md").read_text(encoding="utf-8")
+        meta = yaml.safe_load(text.split("---", 2)[1])
+        assert meta["title"] == title, meta
+        for ev in (bundle / "write-events").glob("*.md"):
+            yaml.safe_load(ev.read_text(encoding="utf-8").split("---", 2)[1])
+        r = run("validate", "--bundle", str(bundle))
+        assert r.returncode == 0, r.stdout + r.stderr
 
 
 def test_sample_validates():
@@ -742,7 +786,8 @@ def test_dailydigest_is_cos_only():
 
 
 if __name__ == "__main__":
-    test_colon_author_parses_when_yaml_installed()
+    test_colon_author_fails_loudly_then_repairs()
+    test_write_quotes_colon_author_and_tricky_title()
     test_sample_validates()
     test_four_pack_seeded_summary_and_lead_sources_are_read_only()
     test_write_requires_author()

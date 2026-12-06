@@ -16,6 +16,9 @@ try:
 except ImportError:
     yaml = None
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from okf_v03 import dump_frontmatter as _okf_dump_frontmatter  # noqa: E402
+
 
 OWNED_TYPES = {
     "Concept": "concepts",
@@ -43,20 +46,91 @@ def slugify(title: str) -> str:
     return s.strip("-") or "untitled"
 
 
-def parse_frontmatter(text: str) -> tuple[dict, str]:
+class FrontmatterError(ValueError):
+    """Frontmatter that a standard YAML parser cannot read (OKF v0.3 E002)."""
+
+
+def parse_frontmatter(text: str, *, lenient: bool = False) -> tuple[dict, str]:
+    """Split and parse frontmatter.
+
+    Invalid YAML raises FrontmatterError. ``lenient=True`` falls back to the
+    hand-written parser; only the repair command uses it (planning-board#363).
+    """
     if not text.startswith("---"):
         return {}, text
     parts = text.split("---", 2)
     if len(parts) < 3:
         return {}, text
+    block, body = parts[1], parts[2].lstrip("\n")
     if yaml:
         try:
-            return yaml.safe_load(parts[1]) or {}, parts[2].lstrip("\n")
+            meta = yaml.safe_load(block)
+        except yaml.YAMLError as exc:
+            if lenient:
+                return _parse_frontmatter_naive(block), body
+            mark = getattr(exc, "problem_mark", None)
+            where = f" at line {mark.line + 1}" if mark is not None else ""
+            problem = getattr(exc, "problem", None) or str(exc).splitlines()[0]
+            raise FrontmatterError(f"invalid YAML{where}: {problem}") from exc
+        if meta is None:
+            return {}, body
+        if not isinstance(meta, dict):
+            if lenient:
+                return _parse_frontmatter_naive(block), body
+            raise FrontmatterError("frontmatter is not a YAML mapping")
+        return meta, body
+    if not lenient:
+        bad = _naive_breaks_yaml(block)
+        if bad:
+            raise FrontmatterError(f"invalid YAML at line {bad[0]}: unquoted value {bad[1]!r}")
+    return _parse_frontmatter_naive(block), body
+
+
+_PLAIN_LINE = re.compile(r"^(\s*(?:-\s+)?)([A-Za-z0-9_.-]+):[ \t]+(.*?)\s*$")
+
+
+def _value_breaks_yaml(value: str) -> bool:
+    """True when ``key: value`` is not valid YAML as written."""
+    if not value or value[0] in "\"'[{|>":
+        return False
+    if yaml:
+        try:
+            yaml.safe_load(f"k: {value}")
         except yaml.YAMLError:
-            # Common author strings contain a colon ("Grok Bot: Second Brain Core").
-            # Fall back so validate/pack still work when PyYAML is installed.
-            pass
-    return _parse_frontmatter_naive(parts[1]), parts[2].lstrip("\n")
+            return True
+        return False
+    return ": " in value or value.endswith(":") or value[0] in "@`%&*!?" or value.startswith("- ")
+
+
+def _naive_breaks_yaml(block: str) -> tuple[int, str] | None:
+    """Without PyYAML: find the first plain value that breaks a YAML parser."""
+    for n, raw in enumerate(block.splitlines(), start=1):
+        m = _PLAIN_LINE.match(raw)
+        if m and _value_breaks_yaml(m.group(3)):
+            return n, m.group(3)
+    return None
+
+
+def repair_frontmatter_text(text: str) -> tuple[str, list[str]]:
+    """Quote the plain values that break YAML. Change nothing else.
+
+    Returns the new text and the keys that were quoted.
+    """
+    if not text.startswith("---"):
+        return text, []
+    parts = text.split("---", 2)
+    if len(parts) < 3:
+        return text, []
+    fixed: list[str] = []
+    lines = parts[1].split("\n")
+    for i, raw in enumerate(lines):
+        m = _PLAIN_LINE.match(raw)
+        if m and _value_breaks_yaml(m.group(3)):
+            lines[i] = f"{m.group(1)}{m.group(2)}: {json.dumps(m.group(3), ensure_ascii=False)}"
+            fixed.append(m.group(2))
+    if not fixed:
+        return text, []
+    return "---" + "\n".join(lines) + "---" + parts[2], fixed
 
 
 def _parse_frontmatter_naive(block: str) -> dict:
@@ -112,25 +186,8 @@ def _parse_frontmatter_naive(block: str) -> dict:
 
 
 def dump_frontmatter(meta: dict) -> str:
-    lines = ["---"]
-    for k, v in meta.items():
-        if v is None:
-            continue
-        if isinstance(v, list):
-            lines.append(f"{k}:")
-            for item in v:
-                if isinstance(item, dict):
-                    lines.append(f"  - target: {item.get('target', '')}")
-                    if item.get("rel"):
-                        lines.append(f"    rel: {item['rel']}")
-                else:
-                    lines.append(f"  - {item}")
-        elif isinstance(v, bool):
-            lines.append(f"{k}: {'true' if v else 'false'}")
-        else:
-            lines.append(f"{k}: {v}")
-    lines.append("---")
-    return "\n".join(lines) + "\n"
+    """Quote every scalar that YAML would misread (see okf_v03.yaml_scalar)."""
+    return _okf_dump_frontmatter(meta)
 
 
 def resolve_bundle(raw: str | None) -> Path:
@@ -285,7 +342,10 @@ def iter_concepts(bundle: Path):
         if p.name in {"index.md", "log.md"}:
             continue
         text = p.read_text(encoding="utf-8")
-        meta, body = parse_frontmatter(text)
+        try:
+            meta, body = parse_frontmatter(text)
+        except FrontmatterError as exc:
+            raise FrontmatterError(f"{p}: {exc}") from exc
         if not meta.get("type"):
             continue
         rel = "/" + str(p.relative_to(bundle)).replace("\\", "/")
@@ -305,6 +365,18 @@ def cmd_validate(args) -> int:
     bundle = Path(args.bundle or os.environ.get("SECOND_BRAIN_ROOT") or "knowledge")
     errors = []
     seen = []
+    for p in sorted(bundle.rglob("*.md")):
+        if p.name in {"index.md", "log.md"}:
+            continue
+        try:
+            parse_frontmatter(p.read_text(encoding="utf-8"))
+        except FrontmatterError as exc:
+            rel = "/" + str(p.relative_to(bundle)).replace("\\", "/")
+            errors.append(f"{rel}: {exc} (run repair-frontmatter)")
+    if errors:
+        result = {"ok": False, "concepts": 0, "errors": errors}
+        print(json.dumps(result, indent=2))
+        return 1
     for c in iter_concepts(bundle):
         seen.append(c["path"])
         for req in ("type", "title"):
@@ -318,6 +390,32 @@ def cmd_validate(args) -> int:
     result = {"ok": len(errors) == 0, "concepts": len(seen), "errors": errors}
     print(json.dumps(result, indent=2))
     return 0 if result["ok"] else 1
+
+
+def cmd_repair_frontmatter(args) -> int:
+    """Quote values that break YAML in existing files. Values only, nothing else."""
+    bundle = Path(args.bundle or os.environ.get("SECOND_BRAIN_ROOT") or "knowledge")
+    repaired, unrepaired = [], []
+    for p in sorted(bundle.rglob("*.md")):
+        text = p.read_text(encoding="utf-8")
+        try:
+            parse_frontmatter(text)
+            continue
+        except FrontmatterError:
+            pass
+        new, keys = repair_frontmatter_text(text)
+        rel = "/" + str(p.relative_to(bundle)).replace("\\", "/")
+        try:
+            parse_frontmatter(new)
+        except FrontmatterError as exc:
+            unrepaired.append({"path": rel, "error": str(exc)})
+            continue
+        if not args.dry_run:
+            p.write_text(new, encoding="utf-8")
+        repaired.append({"path": rel, "quoted": keys})
+    print(json.dumps({"ok": not unrepaired, "dry_run": bool(args.dry_run), "repaired": repaired,
+                      "unrepaired": unrepaired}, indent=2))
+    return 0 if not unrepaired else 1
 
 
 def estimate_tokens(text: str) -> int:
@@ -572,9 +670,24 @@ def main():
         help="Print compact card-friendly markdown. Bodies off. Fail-closed budget.",
     )
 
+    r = sub.add_parser("repair-frontmatter", help="Quote values that break YAML in existing files")
+    r.add_argument("--bundle", default="")
+    r.add_argument("--dry-run", action="store_true")
+
     args = p.parse_args()
-    fn = {"init-bundle": cmd_init, "write": cmd_write, "validate": cmd_validate, "pack": cmd_pack}[args.cmd]
-    return fn(args)
+    fn = {
+        "init-bundle": cmd_init,
+        "write": cmd_write,
+        "validate": cmd_validate,
+        "pack": cmd_pack,
+        "repair-frontmatter": cmd_repair_frontmatter,
+    }[args.cmd]
+    try:
+        return fn(args)
+    except FrontmatterError as exc:
+        print(json.dumps({"error": "invalid frontmatter", "detail": str(exc),
+                          "hint": "run: sbc_common.py repair-frontmatter --bundle <bundle>"}))
+        return 2
 
 
 if __name__ == "__main__":
