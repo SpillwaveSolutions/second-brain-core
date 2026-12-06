@@ -2,10 +2,11 @@
 """Find a directly stated count in a Core bundle and report its exact source."""
 import argparse
 import json
+import sys
 import re
 from pathlib import Path
 
-from sbc_common import (TINY_HOPS, TINY_MAX_NODES, estimate_tokens, iter_concepts, pack_paths,
+from sbc_common import (FrontmatterError, TINY_HOPS, TINY_MAX_NODES, estimate_tokens, iter_concepts, pack_paths,
                         render_pack_summary, render_with_count, resolve_pack_budget)
 
 
@@ -68,9 +69,15 @@ def main():
     args = parser.parse_args()
     if not args.root.is_dir() or not args.subject.strip() or not args.unit.strip():
         parser.error("a local bundle, subject and count unit are required")
-    card = recall(args.root.resolve(), args.subject.strip(), args.unit.strip())
+    try:
+        card = recall(args.root.resolve(), args.subject.strip(), args.unit.strip())
+    except FrontmatterError as exc:
+        print(json.dumps({"error": "invalid frontmatter", "detail": str(exc),
+                          "hint": "run: sbc_common.py repair-frontmatter --bundle <bundle>"}))
+        return 2
     print(json.dumps(card) if args.json else render(card))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

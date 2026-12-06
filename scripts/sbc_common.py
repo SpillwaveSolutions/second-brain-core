@@ -17,7 +17,7 @@ except ImportError:
     yaml = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from okf_v03 import dump_frontmatter as _okf_dump_frontmatter  # noqa: E402
+from okf_v03 import dump_frontmatter as _okf_dump_frontmatter, quote as _okf_quote  # noqa: E402
 
 
 OWNED_TYPES = {
@@ -126,7 +126,12 @@ def repair_frontmatter_text(text: str) -> tuple[str, list[str]]:
     for i, raw in enumerate(lines):
         m = _PLAIN_LINE.match(raw)
         if m and _value_breaks_yaml(m.group(3)):
-            lines[i] = f"{m.group(1)}{m.group(2)}: {json.dumps(m.group(3), ensure_ascii=False)}"
+            # " #" starts a YAML comment: keep it outside the quotes.
+            value, tail = m.group(3), ""
+            cm = re.search(r"\s+#", value)
+            if cm:
+                value, tail = value[: cm.start()], value[cm.start():]
+            lines[i] = f"{m.group(1)}{m.group(2)}: {_okf_quote(value)}{tail}"
             fixed.append(m.group(2))
     if not fixed:
         return text, []

@@ -23,6 +23,8 @@ CASES = [
     "", "a: b # c - d", "line\nbreak", "tab\tin", "C:\\path", "x,y", ", lead comma",
     "émoji ✓", "Plain words", "/concepts/northstar.md", "grok-bot/okf-graph-eng",
     "Title: colon, # hash, - dash",
+    "=", "<<", "0b101", "+0x1f", "0x1_F", "1.5_0", "1_000", ".5", "-.inf", ".NaN", "12:30:45",
+    "3 tips for agents", "del\x7f", "nel\x85", "ls\u2028", "bom\ufeff", "Pros and cons",
 ]
 
 
@@ -46,8 +48,17 @@ class YamlScalarTest(unittest.TestCase):
             self.assertEqual(yaml_scalar(case), case)
 
     def test_non_strings_keep_their_type(self):
-        got = load(dump_frontmatter({"n": 3, "f": 0.5, "b": True, "x": False}))
-        self.assertEqual(got, {"n": 3, "f": 0.5, "b": True, "x": False})
+        meta = {"n": 3, "f": 0.5, "b": True, "x": False, "big": 1e20, "tiny": 1e-7, "neg": -2.5}
+        self.assertEqual(load(dump_frontmatter(meta)), meta)
+        got = load(dump_frontmatter({"inf": float("inf"), "ninf": float("-inf"), "nan": float("nan")}))
+        self.assertEqual(got["inf"], float("inf"))
+        self.assertEqual(got["ninf"], float("-inf"))
+        self.assertNotEqual(got["nan"], got["nan"])
+
+    def test_empty_and_nested_containers(self):
+        meta = {"m": {}, "items": [{}, ["a", "b: c"], {"k": "v"}], "sub": {"inner": {"deep": "Grok Bot: X"}}}
+        self.assertEqual(load(dump_frontmatter(meta)), meta)
+        self.assertEqual(load(dump_frontmatter({"m": {"only": None}})), {"m": {}})
 
     def test_list_of_dicts_keeps_every_key(self):
         meta = {"sources": [{"resource": "/a.md", "title": "A: one", "note": "x"}]}

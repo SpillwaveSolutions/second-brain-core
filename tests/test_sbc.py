@@ -73,7 +73,7 @@ def test_colon_author_fails_loudly_then_repairs():
             "---\n"
             "type: Concept\n"
             "title: Colon Author\n"
-            "author: Grok Bot: Second Brain Core\n"
+            "author: Grok Bot: Second Brain Core  # legacy actor string\n"
             "---\n\n# Colon Author\n"
         )
         dest.write_text(original, encoding="utf-8")
@@ -83,6 +83,13 @@ def test_colon_author_fails_loudly_then_repairs():
         r = run("pack", "--bundle", str(bundle), "--root", "Colon Author", "--summary")
         assert r.returncode == 2, r.stdout + r.stderr
         assert "repair-frontmatter" in r.stdout, r.stdout
+        r = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "sbc_recall.py"), "--root", str(bundle),
+             "--subject", "colon", "--unit", "authors"],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 2, r.stdout + r.stderr
+        assert "repair-frontmatter" in r.stdout and "Traceback" not in r.stderr, r.stdout + r.stderr
 
         r = run("repair-frontmatter", "--bundle", str(bundle), "--dry-run")
         assert r.returncode == 0, r.stdout + r.stderr
@@ -91,7 +98,7 @@ def test_colon_author_fails_loudly_then_repairs():
         assert r.returncode == 0, r.stdout + r.stderr
         repaired = dest.read_text(encoding="utf-8")
         assert repaired == original.replace(
-            "author: Grok Bot: Second Brain Core", 'author: "Grok Bot: Second Brain Core"'
+            "author: Grok Bot: Second Brain Core  #", 'author: "Grok Bot: Second Brain Core"  #'
         ), repaired
 
         r = run("validate", "--bundle", str(bundle))
