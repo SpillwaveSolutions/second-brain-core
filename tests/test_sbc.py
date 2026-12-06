@@ -73,13 +73,15 @@ def test_colon_author_fails_loudly_then_repairs():
             "---\n"
             "type: Concept\n"
             "title: Colon Author\n"
-            "author: Grok Bot: Second Brain Core  # legacy actor string\n"
+            "note: |\n  author: Keep: literal --- text\n"
+            "author:   Grok Bot: Second Brain Core  # legacy actor string  \n"
             "---\n\n# Colon Author\n"
         )
-        dest.write_text(original, encoding="utf-8")
+        original = original.replace("\n", "\r\n")
+        dest.write_bytes(original.encode("utf-8"))
         r = run("validate", "--bundle", str(bundle))
         assert r.returncode == 1, r.stdout + r.stderr
-        assert "colon-author.md: invalid YAML at line 4" in r.stdout, r.stdout
+        assert "colon-author.md: invalid YAML at line 6" in r.stdout, r.stdout
         r = run("pack", "--bundle", str(bundle), "--root", "Colon Author", "--summary")
         assert r.returncode == 2, r.stdout + r.stderr
         assert "repair-frontmatter" in r.stdout, r.stdout
@@ -93,12 +95,12 @@ def test_colon_author_fails_loudly_then_repairs():
 
         r = run("repair-frontmatter", "--bundle", str(bundle), "--dry-run")
         assert r.returncode == 0, r.stdout + r.stderr
-        assert dest.read_text(encoding="utf-8") == original
+        assert dest.read_bytes() == original.encode("utf-8")
         r = run("repair-frontmatter", "--bundle", str(bundle))
         assert r.returncode == 0, r.stdout + r.stderr
-        repaired = dest.read_text(encoding="utf-8")
+        repaired = dest.read_bytes().decode("utf-8")
         assert repaired == original.replace(
-            "author: Grok Bot: Second Brain Core  #", 'author: "Grok Bot: Second Brain Core"  #'
+            "Grok Bot: Second Brain Core  #", '"Grok Bot: Second Brain Core"  #'
         ), repaired
 
         r = run("validate", "--bundle", str(bundle))
@@ -115,15 +117,16 @@ def test_write_quotes_colon_author_and_tricky_title():
     with tempfile.TemporaryDirectory() as td:
         bundle = Path(td) / "knowledge"
         run("init-bundle", "--bundle", str(bundle), "--title", "Quotes", "--catalogs", "concepts")
-        title = "- Draft: plan #2 for Q1"
+        title = "- Draft: plan #2 for Q1 🚀\x7f"
         r = run(
             "write", "--bundle", str(bundle), "--type", "Concept", "--title", title,
-            "--slug", "tricky", "--author", "grok-bot/second-brain-core",
+            "--slug", "tricky", "--tags", "🪐\x7f,ok", "--author", "grok-bot/second-brain-core",
         )
         assert r.returncode == 0, r.stdout + r.stderr
         text = (bundle / "concepts" / "tricky.md").read_text(encoding="utf-8")
         meta = yaml.safe_load(text.split("---", 2)[1])
         assert meta["title"] == title, meta
+        assert meta["tags"] == ["🪐\x7f", "ok"], meta
         for ev in (bundle / "write-events").glob("*.md"):
             yaml.safe_load(ev.read_text(encoding="utf-8").split("---", 2)[1])
         r = run("validate", "--bundle", str(bundle))
@@ -192,7 +195,7 @@ def test_isolation_two_sessions_do_not_clobber():
         git(repo, "config", "user.email", "test@example.com")
         git(repo, "config", "user.name", "tester")
         knowledge = repo / "knowledge"
-        r = run("init-bundle", "--bundle", str(knowledge), "--title", "Shared", "--catalogs", "concepts")
+        r = run("init-bundle", "--bundle", str(knowledge), "--title", "Shared", "--catalogs", "concepts,write-events")
         assert r.returncode == 0, r.stdout + r.stderr
         git(repo, "add", ".")
         git(repo, "commit", "-m", "seed")

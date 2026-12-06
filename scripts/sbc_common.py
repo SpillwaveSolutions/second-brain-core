@@ -50,18 +50,36 @@ class FrontmatterError(ValueError):
     """Frontmatter that a standard YAML parser cannot read (OKF v0.3 E002)."""
 
 
+def frontmatter_hint() -> str:
+    if yaml is None:
+        return "install PyYAML in the Python environment running Core"
+    return "run: sbc_common.py repair-frontmatter --bundle <bundle>"
+
+
+_FENCE = re.compile(r"^---[ \t]*\r?$", re.MULTILINE)
+
+
+def _frontmatter_bounds(text: str) -> tuple[int, int, int] | None:
+    opening = _FENCE.match(text)
+    if opening is None:
+        return None
+    closing = _FENCE.search(text, opening.end())
+    if closing is None:
+        raise FrontmatterError("frontmatter is missing its closing --- line")
+    return opening.end(), closing.start(), closing.end()
+
+
 def parse_frontmatter(text: str, *, lenient: bool = False) -> tuple[dict, str]:
     """Split and parse frontmatter.
 
     Invalid YAML raises FrontmatterError. ``lenient=True`` falls back to the
-    hand-written parser; only the repair command uses it (planning-board#363).
+    hand-written parser for explicit recovery (planning-board#363).
     """
-    if not text.startswith("---"):
+    bounds = _frontmatter_bounds(text)
+    if bounds is None:
         return {}, text
-    parts = text.split("---", 2)
-    if len(parts) < 3:
-        return {}, text
-    block, body = parts[1], parts[2].lstrip("\n")
+    start, end, body_start = bounds
+    block, body = text[start:end], text[body_start:].lstrip("\r\n")
     if yaml:
         try:
             meta = yaml.safe_load(block)
@@ -80,62 +98,51 @@ def parse_frontmatter(text: str, *, lenient: bool = False) -> tuple[dict, str]:
             raise FrontmatterError("frontmatter is not a YAML mapping")
         return meta, body
     if not lenient:
-        bad = _naive_breaks_yaml(block)
-        if bad:
-            raise FrontmatterError(f"invalid YAML at line {bad[0]}: unquoted value {bad[1]!r}")
+        raise FrontmatterError("PyYAML is required for strict frontmatter parsing")
     return _parse_frontmatter_naive(block), body
 
 
-_PLAIN_LINE = re.compile(r"^(\s*(?:-\s+)?)([A-Za-z0-9_.-]+):[ \t]+(.*?)\s*$")
-
-
-def _value_breaks_yaml(value: str) -> bool:
-    """True when ``key: value`` is not valid YAML as written."""
-    if not value or value[0] in "\"'[{|>":
-        return False
-    if yaml:
-        try:
-            yaml.safe_load(f"k: {value}")
-        except yaml.YAMLError:
-            return True
-        return False
-    return ": " in value or value.endswith(":") or value[0] in "@`%&*!?" or value.startswith("- ")
-
-
-def _naive_breaks_yaml(block: str) -> tuple[int, str] | None:
-    """Without PyYAML: find the first plain value that breaks a YAML parser."""
-    for n, raw in enumerate(block.splitlines(), start=1):
-        m = _PLAIN_LINE.match(raw)
-        if m and _value_breaks_yaml(m.group(3)):
-            return n, m.group(3)
-    return None
+_PLAIN_LINE = re.compile(r"^([ \t]*(?:-[ \t]+)?([A-Za-z0-9_.-]+):[ \t]+)(\S.*?)([ \t]*\r?)$")
 
 
 def repair_frontmatter_text(text: str) -> tuple[str, list[str]]:
-    """Quote the plain values that break YAML. Change nothing else.
-
-    Returns the new text and the keys that were quoted.
-    """
-    if not text.startswith("---"):
+    """Quote invalid plain values on parser-reported lines. Preserve all other bytes."""
+    bounds = _frontmatter_bounds(text)
+    if bounds is None:
         return text, []
-    parts = text.split("---", 2)
-    if len(parts) < 3:
-        return text, []
-    fixed: list[str] = []
-    lines = parts[1].split("\n")
-    for i, raw in enumerate(lines):
-        m = _PLAIN_LINE.match(raw)
-        if m and _value_breaks_yaml(m.group(3)):
-            # " #" starts a YAML comment: keep it outside the quotes.
-            value, tail = m.group(3), ""
-            cm = re.search(r"\s+#", value)
-            if cm:
-                value, tail = value[: cm.start()], value[cm.start():]
-            lines[i] = f"{m.group(1)}{m.group(2)}: {_okf_quote(value)}{tail}"
-            fixed.append(m.group(2))
-    if not fixed:
-        return text, []
-    return "---" + "\n".join(lines) + "---" + parts[2], fixed
+    if yaml is None:
+        raise FrontmatterError("PyYAML is required to verify frontmatter repairs")
+    start, end, _ = bounds
+    lines = text[start:end].split("\n")
+    fixed = []
+    while True:
+        try:
+            yaml.safe_load("\n".join(lines))
+            break
+        except yaml.MarkedYAMLError as exc:
+            mark = exc.problem_mark
+            if mark is None or mark.line >= len(lines):
+                return text, []
+            line = mark.line
+        except yaml.YAMLError:
+            return text, []
+        # A malformed flow collection or block scalar needs human review.
+        match = _PLAIN_LINE.fullmatch(lines[line])
+        if match is None or match[3][0] in "\"'[{|>":
+            return text, []
+        raw = match[3]
+        comment = re.search(r"[ \t]+#", raw)
+        value_end = comment.start() if comment else len(raw)
+        value = raw[:value_end]
+        # A syntax error elsewhere can be reported at the next valid key.
+        try:
+            yaml.safe_load(f"k: {value}")
+        except yaml.YAMLError:
+            lines[line] = match[1] + _okf_quote(value) + raw[value_end:] + match[4]
+            fixed.append(match[2])
+        else:
+            return text, []
+    return text[:start] + "\n".join(lines) + text[end:], fixed
 
 
 def _parse_frontmatter_naive(block: str) -> dict:
@@ -377,7 +384,7 @@ def cmd_validate(args) -> int:
             parse_frontmatter(p.read_text(encoding="utf-8"))
         except FrontmatterError as exc:
             rel = "/" + str(p.relative_to(bundle)).replace("\\", "/")
-            errors.append(f"{rel}: {exc} (run repair-frontmatter)")
+            errors.append(f"{rel}: {exc} ({frontmatter_hint()})")
     if errors:
         result = {"ok": False, "concepts": 0, "errors": errors}
         print(json.dumps(result, indent=2))
@@ -400,23 +407,25 @@ def cmd_validate(args) -> int:
 def cmd_repair_frontmatter(args) -> int:
     """Quote values that break YAML in existing files. Values only, nothing else."""
     bundle = Path(args.bundle or os.environ.get("SECOND_BRAIN_ROOT") or "knowledge")
+    if yaml is None:
+        raise FrontmatterError("PyYAML is required to verify frontmatter repairs")
     repaired, unrepaired = [], []
     for p in sorted(bundle.rglob("*.md")):
-        text = p.read_text(encoding="utf-8")
+        text = p.read_bytes().decode("utf-8")
         try:
             parse_frontmatter(text)
             continue
         except FrontmatterError:
             pass
-        new, keys = repair_frontmatter_text(text)
-        rel = "/" + str(p.relative_to(bundle)).replace("\\", "/")
+        rel = "/" + p.relative_to(bundle).as_posix()
         try:
+            new, keys = repair_frontmatter_text(text)
             parse_frontmatter(new)
         except FrontmatterError as exc:
             unrepaired.append({"path": rel, "error": str(exc)})
             continue
         if not args.dry_run:
-            p.write_text(new, encoding="utf-8")
+            p.write_bytes(new.encode("utf-8"))
         repaired.append({"path": rel, "quoted": keys})
     print(json.dumps({"ok": not unrepaired, "dry_run": bool(args.dry_run), "repaired": repaired,
                       "unrepaired": unrepaired}, indent=2))
@@ -691,7 +700,7 @@ def main():
         return fn(args)
     except FrontmatterError as exc:
         print(json.dumps({"error": "invalid frontmatter", "detail": str(exc),
-                          "hint": "run: sbc_common.py repair-frontmatter --bundle <bundle>"}))
+                          "hint": frontmatter_hint()}))
         return 2
 
 

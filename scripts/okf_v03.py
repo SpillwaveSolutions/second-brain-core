@@ -49,9 +49,19 @@ def needs_quote(s: str) -> bool:
     return False
 
 
+# JSON already escapes C0 controls. YAML also rejects or interprets these
+# literal code points inside JSON strings. Keep supplementary characters intact.
+_YAML_UNSAFE = re.compile(r"[\x7f-\x9f\u2028\u2029\ud800-\udfff\ufeff\ufffe\uffff]")
+
+
+def _yaml_json(value) -> str:
+    encoded = json.dumps(value, ensure_ascii=False, default=str)
+    return _YAML_UNSAFE.sub(lambda m: f"\\u{ord(m[0]):04x}", encoded)
+
+
 def quote(s: str) -> str:
-    """A JSON string is a valid YAML double-quoted scalar. Escape what YAML cannot hold raw."""
-    return json.dumps(s, ensure_ascii=not all(_printable(c) or c in "\n\t\r" for c in s))
+    """Return one YAML-safe double-quoted string."""
+    return _yaml_json(s)
 
 
 def yaml_float(f: float) -> str:
@@ -88,7 +98,7 @@ def yaml_scalar(value) -> str:
 
 def _flow(value) -> str:
     """Nested lists and mappings inside a list item: JSON is valid YAML flow style."""
-    return json.dumps(value, ensure_ascii=True, default=str)
+    return _yaml_json(value)
 
 
 def dump_yaml_lines(key: str, value, indent: int = 0) -> list[str]:

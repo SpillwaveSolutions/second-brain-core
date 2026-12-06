@@ -6,7 +6,7 @@ import sys
 import re
 from pathlib import Path
 
-from sbc_common import (FrontmatterError, TINY_HOPS, TINY_MAX_NODES, estimate_tokens, iter_concepts, pack_paths,
+from sbc_common import (FrontmatterError, TINY_HOPS, TINY_MAX_NODES, estimate_tokens, frontmatter_hint, iter_concepts, pack_paths,
                         render_pack_summary, render_with_count, resolve_pack_budget)
 
 
@@ -73,7 +73,7 @@ def main():
         card = recall(args.root.resolve(), args.subject.strip(), args.unit.strip())
     except FrontmatterError as exc:
         print(json.dumps({"error": "invalid frontmatter", "detail": str(exc),
-                          "hint": "run: sbc_common.py repair-frontmatter --bundle <bundle>"}))
+                          "hint": frontmatter_hint()}))
         return 2
     print(json.dumps(card) if args.json else render(card))
     return 0

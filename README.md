@@ -29,6 +29,15 @@ Point the plugin at a shared knowledge root (default `knowledge/`). All sibling 
 | `/sbc-session` | Open or close an isolated write session (worktree + PR) |
 | `/sbc-doctor` | Health check of the bundle this plugin owns |
 
+Core requires PyYAML in the Python environment that reads and validates
+frontmatter. Install it before enabling the plugin. Before updating an
+existing bundle, preview repairs with the candidate version. Review and apply
+any repairs in the bundle's owned session before enabling strict validation.
+
+```bash
+python3 scripts/sbc_common.py repair-frontmatter --bundle PATH --dry-run
+```
+
 ## Nouns this plugin may write
 
 | Type | Meaning |

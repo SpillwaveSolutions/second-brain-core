@@ -5,6 +5,7 @@ Every ContentPack copy of the quoting rule must pass CASES.
 """
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 import yaml
@@ -25,6 +26,7 @@ CASES = [
     "Title: colon, # hash, - dash",
     "=", "<<", "0b101", "+0x1f", "0x1_F", "1.5_0", "1_000", ".5", "-.inf", ".NaN", "12:30:45",
     "3 tips for agents", "del\x7f", "nel\x85", "ls\u2028", "bom\ufeff", "Pros and cons",
+    "🚀\x7f", "🪐\x00\x85🌍\u2028\u2029\ufeff", r"🚀\u007f" + "\x9f",
 ]
 
 
@@ -37,7 +39,9 @@ class YamlScalarTest(unittest.TestCase):
         for case in CASES:
             with self.subTest(case=case):
                 meta = {"title": case, "tags": [case, "ok"], "links": [{"target": "/a.md", "rel": case}]}
-                got = load(dump_frontmatter(meta))
+                text = dump_frontmatter(meta)
+                got = load(text)
+                self.assertEqual(parse_frontmatter(text)[0], meta)
                 self.assertEqual(got["title"], case)
                 self.assertEqual(got["tags"][0], case)
                 self.assertEqual(got["links"][0]["rel"], case)
@@ -56,7 +60,7 @@ class YamlScalarTest(unittest.TestCase):
         self.assertNotEqual(got["nan"], got["nan"])
 
     def test_empty_and_nested_containers(self):
-        meta = {"m": {}, "items": [{}, ["a", "b: c"], {"k": "v"}], "sub": {"inner": {"deep": "Grok Bot: X"}}}
+        meta = {"m": {}, "items": [{}, ["a", "🪐\x7f", "b: c"], {"k": "v"}], "sub": {"inner": {"deep": "Grok Bot: X"}}}
         self.assertEqual(load(dump_frontmatter(meta)), meta)
         self.assertEqual(load(dump_frontmatter({"m": {"only": None}})), {"m": {}})
 
@@ -85,6 +89,16 @@ class YamlScalarTest(unittest.TestCase):
         meta, body = parse_frontmatter(bad, lenient=True)
         self.assertEqual(meta["title"], "Grok Bot: X")
         self.assertEqual(body, "body\n")
+
+    @patch("sbc_common.yaml", None)
+    def test_strict_read_requires_parser_and_repair_stays_explicit(self):
+        from sbc_common import FrontmatterError
+
+        for value in ("[broken", "valid"):
+            text = f"---\ntags: {value}\n---\n\nbody\n"
+            with self.subTest(value=value), self.assertRaisesRegex(FrontmatterError, "PyYAML"):
+                parse_frontmatter(text)
+            self.assertEqual(parse_frontmatter(text, lenient=True), ({"tags": value}, "body\n"))
 
 
 if __name__ == "__main__":
