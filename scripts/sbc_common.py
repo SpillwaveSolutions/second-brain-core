@@ -56,11 +56,92 @@ def frontmatter_hint() -> str:
     return "run: sbc_common.py repair-frontmatter --bundle <bundle>"
 
 
+_OPENING_FENCE = re.compile(r"\A\ufeff?---[ \t]*\r?$", re.MULTILINE)
 _FENCE = re.compile(r"^---[ \t]*\r?$", re.MULTILINE)
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_SURROGATE_ESCAPE = re.compile(r"\\(?:u|U0000)[dD][89a-fA-F]")
+# Consume escaped backslashes so a literal "\\ud83d\\ude80" stays literal.
+_PAIR = re.compile(r"\\\\|\\(?:u|U0000)([dD][89aAbB][\da-fA-F]{2})"
+                   r"\\(?:u|U0000)([dD][c-fC-F][\da-fA-F]{2})", re.ASCII)
+
+
+if yaml is not None:
+    class _OKFLoader(yaml.SafeLoader):
+        """OKF keeps implicit dates and timestamps as strings."""
+
+    _OKFLoader.yaml_implicit_resolvers = {
+        ch: [(tag, rx) for tag, rx in entries if tag != "tag:yaml.org,2002:timestamp"]
+        for ch, entries in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+
+
+    class _LegacyLoader(_OKFLoader):
+        """Check whether combining UTF-16 escapes would collapse distinct field names."""
+
+        def construct_mapping(self, node, deep=False):
+            mapping = super().construct_mapping(node, deep=deep)
+            normalized_keys = set()
+            for key in mapping:
+                if isinstance(key, str) and _SURROGATE.search(key):
+                    normalized = key.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+                    if normalized in mapping or normalized in normalized_keys:
+                        raise FrontmatterError(
+                            f"Unicode repair would create a duplicate mapping key at line {node.start_mark.line + 1}; "
+                            "resolve the conflicting keys manually"
+                        )
+                    normalized_keys.add(normalized)
+            return mapping
+
+
+def _load_okf_yaml(block: str, *, check_legacy_keys: bool = False):
+    try:
+        return yaml.load(block, Loader=_LegacyLoader if check_legacy_keys else _OKFLoader)
+    except FrontmatterError:
+        raise
+    except (ValueError, OverflowError) as exc:
+        raise FrontmatterError(f"invalid YAML scalar: {exc}") from exc
+
+
+def _join_pair(match: re.Match) -> str:
+    if match[1] is None:
+        return match[0]
+    high, low = int(match[1], 16), int(match[2], 16)
+    return chr(0x10000 + ((high - 0xD800) << 10) + low - 0xDC00)
+
+
+def _normalize_legacy_unicode(block: str) -> tuple[str, list[int]]:
+    """Repair only decoded surrogate pairs inside double-quoted YAML tokens."""
+    if not _SURROGATE_ESCAPE.search(block):
+        return block, []
+    pieces, lines = [], []
+    start = 0
+    for token in yaml.scan(block):
+        if not isinstance(token, yaml.ScalarToken) or token.style != '"' or not _SURROGATE.search(token.value):
+            continue
+        line = token.start_mark.line + 1
+        try:
+            normalized = token.value.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+        except UnicodeDecodeError as exc:
+            raise FrontmatterError(
+                f"unpaired Unicode surrogate at line {line}; replace the invalid escape with the intended character"
+            ) from exc
+        left, right = token.start_mark.index, token.end_mark.index
+        spelling = _PAIR.sub(_join_pair, block[left:right])
+        # YAML also permits line continuations between escapes. In that case
+        # re-quote only this token from its verified value, retaining any anchor.
+        if yaml.safe_load(spelling) != normalized:
+            spelling = _okf_quote(normalized)
+        pieces.extend((block[start:left], spelling))
+        start = right
+        lines.append(line)
+    if lines:
+        _load_okf_yaml(block, check_legacy_keys=True)
+    pieces.append(block[start:])
+    return "".join(pieces), lines
 
 
 def _frontmatter_bounds(text: str) -> tuple[int, int, int] | None:
-    opening = _FENCE.match(text)
+    opening = _OPENING_FENCE.match(text)
     if opening is None:
         return None
     closing = _FENCE.search(text, opening.end())
@@ -69,7 +150,7 @@ def _frontmatter_bounds(text: str) -> tuple[int, int, int] | None:
     return opening.end(), closing.start(), closing.end()
 
 
-def parse_frontmatter(text: str, *, lenient: bool = False) -> tuple[dict, str]:
+def parse_frontmatter(text: str, *, lenient: bool = False, require_canonical: bool = False) -> tuple[dict, str]:
     """Split and parse frontmatter.
 
     Invalid YAML raises FrontmatterError. ``lenient=True`` falls back to the
@@ -82,7 +163,10 @@ def parse_frontmatter(text: str, *, lenient: bool = False) -> tuple[dict, str]:
     block, body = text[start:end], text[body_start:].lstrip("\r\n")
     if yaml:
         try:
-            meta = yaml.safe_load(block)
+            block, legacy_lines = _normalize_legacy_unicode(block)
+            if require_canonical and legacy_lines:
+                raise FrontmatterError(f"legacy Unicode surrogate pair at line {legacy_lines[0]}")
+            meta = _load_okf_yaml(block)
         except yaml.YAMLError as exc:
             if lenient:
                 return _parse_frontmatter_naive(block), body
@@ -90,7 +174,7 @@ def parse_frontmatter(text: str, *, lenient: bool = False) -> tuple[dict, str]:
             where = f" at line {mark.line + 1}" if mark is not None else ""
             problem = getattr(exc, "problem", None) or str(exc).splitlines()[0]
             raise FrontmatterError(f"invalid YAML{where}: {problem}") from exc
-        if meta is None:
+        if meta is None and all(not line.strip() or line.lstrip().startswith("#") for line in block.splitlines()):
             return {}, body
         if not isinstance(meta, dict):
             if lenient:
@@ -105,8 +189,8 @@ def parse_frontmatter(text: str, *, lenient: bool = False) -> tuple[dict, str]:
 _PLAIN_LINE = re.compile(r"^([ \t]*(?:-[ \t]+)?([A-Za-z0-9_.-]+):[ \t]+)(\S.*?)([ \t]*\r?)$")
 
 
-def repair_frontmatter_text(text: str) -> tuple[str, list[str]]:
-    """Quote invalid plain values on parser-reported lines. Preserve all other bytes."""
+def repair_frontmatter_text(text: str, *, normalized_lines: list[int] | None = None) -> tuple[str, list[str]]:
+    """Quote invalid plain values and normalize verified surrogate pairs."""
     bounds = _frontmatter_bounds(text)
     if bounds is None:
         return text, []
@@ -117,7 +201,7 @@ def repair_frontmatter_text(text: str) -> tuple[str, list[str]]:
     fixed = []
     while True:
         try:
-            yaml.safe_load("\n".join(lines))
+            _load_okf_yaml("\n".join(lines))
             break
         except yaml.MarkedYAMLError as exc:
             mark = exc.problem_mark
@@ -136,13 +220,33 @@ def repair_frontmatter_text(text: str) -> tuple[str, list[str]]:
         value = raw[:value_end]
         # A syntax error elsewhere can be reported at the next valid key.
         try:
-            yaml.safe_load(f"k: {value}")
+            _load_okf_yaml(f"k: {value}")
         except yaml.YAMLError:
             lines[line] = match[1] + _okf_quote(value) + raw[value_end:] + match[4]
             fixed.append(match[2])
         else:
             return text, []
-    return text[:start] + "\n".join(lines) + text[end:], fixed
+    block, changed_lines = _normalize_legacy_unicode("\n".join(lines))
+    if normalized_lines is not None:
+        normalized_lines.extend(changed_lines)
+    return text[:start] + block + text[end:], fixed
+
+
+def _legacy_value(raw: str) -> str:
+    value = raw.strip()
+    if value.startswith('"') and value.endswith('"'):
+        try:
+            decoded = json.loads(value)
+        except json.JSONDecodeError as exc:
+            if _SURROGATE_ESCAPE.search(value):
+                raise FrontmatterError("invalid Unicode escape in legacy quoted value") from exc
+        else:
+            if _SURROGATE.search(decoded):
+                raise FrontmatterError("unpaired Unicode surrogate; replace the invalid escape with the intended character")
+            return decoded
+    if value.startswith("'") and value.endswith("'"):
+        return value[1:-1].replace("''", "'")
+    return value
 
 
 def _parse_frontmatter_naive(block: str) -> dict:
@@ -168,29 +272,29 @@ def _parse_frontmatter_naive(block: str) -> dict:
             continue
         if key is not None and acc is not None and raw.startswith("  - "):
             rest = raw[4:].strip()
-            if ":" in rest:
+            if ":" in rest and not rest.startswith(('"', "'")):
                 current = {}
                 k, v = rest.split(":", 1)
-                current[k.strip()] = v.strip().strip('"').strip("'")
+                current[k.strip()] = _legacy_value(v)
                 acc.append(current)
             else:
                 current = None
-                acc.append(rest.strip('"').strip("'"))
+                acc.append(_legacy_value(rest))
             continue
         if key is not None and current is not None and raw.startswith("    "):
             if ":" in raw:
                 k, v = raw.strip().split(":", 1)
-                current[k.strip()] = v.strip().strip('"').strip("'")
+                current[k.strip()] = _legacy_value(v)
             continue
         if ":" in raw and not raw.startswith(" "):
             key = None
             acc = None
             current = None
             k, v = raw.split(":", 1)
-            val = v.strip().strip('"').strip("'")
-            if val.lower() == "true":
+            val = _legacy_value(v)
+            if v.strip().lower() == "true":
                 meta[k.strip()] = True
-            elif val.lower() == "false":
+            elif v.strip().lower() == "false":
                 meta[k.strip()] = False
             else:
                 meta[k.strip()] = val
@@ -349,13 +453,49 @@ def cmd_write(args) -> int:
     return 0
 
 
+def _bundle_markdown(bundle: Path):
+    """Visible Markdown inside the bundle, including indexes and logs (OKF §3.2)."""
+    root = bundle.resolve()
+    if not root.is_dir():
+        raise OSError(f"bundle is not a directory: {bundle}")
+
+    def raise_walk_error(error: OSError):
+        raise error
+
+    for directory, dirs, files in os.walk(bundle, onerror=raise_walk_error):
+        dirs[:] = sorted(name for name in dirs if not name.startswith("."))
+        for name in sorted(files):
+            if name.startswith(".") or not name.endswith(".md"):
+                continue
+            path = Path(directory) / name
+            try:
+                target = path.resolve()
+            except RuntimeError as exc:
+                raise OSError(f"cannot resolve bundle path {path}: {exc}") from exc
+            if not target.is_relative_to(root) or any(p.startswith(".") for p in target.relative_to(root).parts):
+                continue
+            if not path.is_file():
+                raise OSError(f"bundle Markdown is not a readable regular file: {path}")
+            yield path
+
+
+def _preflight_files(bundle: Path) -> list[Path]:
+    paths = list(_bundle_markdown(bundle))
+    if not paths:
+        raise OSError(f"bundle contains no visible Markdown files: {bundle}")
+    if yaml is None:
+        raise FrontmatterError("PyYAML is required to validate or repair bundle frontmatter")
+    return paths
+
+
 def iter_concepts(bundle: Path):
-    for p in bundle.rglob("*.md"):
+    for p in _bundle_markdown(bundle):
         if p.name in {"index.md", "log.md"}:
             continue
-        text = p.read_text(encoding="utf-8")
         try:
-            meta, body = parse_frontmatter(text)
+            meta, body = parse_frontmatter(p.read_text(encoding="utf-8"))
+        except UnicodeDecodeError as exc:
+            raise FrontmatterError(f"{p}: could not read UTF-8 Markdown: {exc}") from exc
         except FrontmatterError as exc:
             raise FrontmatterError(f"{p}: {exc}") from exc
         if not meta.get("type"):
@@ -377,28 +517,26 @@ def cmd_validate(args) -> int:
     bundle = Path(args.bundle or os.environ.get("SECOND_BRAIN_ROOT") or "knowledge")
     errors = []
     seen = []
-    for p in sorted(bundle.rglob("*.md")):
-        if p.name in {"index.md", "log.md"}:
-            continue
+    for p in _preflight_files(bundle):
+        rel = "/" + p.relative_to(bundle).as_posix()
         try:
-            parse_frontmatter(p.read_text(encoding="utf-8"))
+            meta, _ = parse_frontmatter(p.read_text(encoding="utf-8"), require_canonical=True)
         except FrontmatterError as exc:
-            rel = "/" + str(p.relative_to(bundle)).replace("\\", "/")
             errors.append(f"{rel}: {exc} ({frontmatter_hint()})")
-    if errors:
-        result = {"ok": False, "concepts": 0, "errors": errors}
-        print(json.dumps(result, indent=2))
-        return 1
-    for c in iter_concepts(bundle):
-        seen.append(c["path"])
-        for req in ("type", "title"):
-            if not c["meta"].get(req):
-                errors.append(f"{c['path']}: missing {req}")
-        for link in c["meta"].get("links") or []:
+            continue
+        except (UnicodeDecodeError, OSError) as exc:
+            errors.append(f"{rel}: could not read UTF-8 Markdown: {exc}")
+            continue
+        if p.name in {"index.md", "log.md"} or not meta.get("type"):
+            continue
+        seen.append(rel)
+        if not meta.get("title"):
+            errors.append(f"{rel}: missing title")
+        for link in meta.get("links") or []:
             if isinstance(link, dict):
-                target = link.get("target", "")
-                if target.startswith("/") and not (bundle / target.lstrip("/")).exists():
-                    errors.append(f"{c['path']}: broken link {target}")
+                target = link.get("target")
+                if isinstance(target, str) and target.startswith("/") and not (bundle / target.lstrip("/")).exists():
+                    errors.append(f"{rel}: broken link {target}")
     result = {"ok": len(errors) == 0, "concepts": len(seen), "errors": errors}
     print(json.dumps(result, indent=2))
     return 0 if result["ok"] else 1
@@ -407,26 +545,32 @@ def cmd_validate(args) -> int:
 def cmd_repair_frontmatter(args) -> int:
     """Quote values that break YAML in existing files. Values only, nothing else."""
     bundle = Path(args.bundle or os.environ.get("SECOND_BRAIN_ROOT") or "knowledge")
-    if yaml is None:
-        raise FrontmatterError("PyYAML is required to verify frontmatter repairs")
     repaired, unrepaired = [], []
-    for p in sorted(bundle.rglob("*.md")):
-        text = p.read_bytes().decode("utf-8")
+    for p in _preflight_files(bundle):
+        rel = "/" + p.relative_to(bundle).as_posix()
         try:
-            parse_frontmatter(text)
+            text = p.read_bytes().decode("utf-8")
+        except (UnicodeDecodeError, OSError) as exc:
+            unrepaired.append({"path": rel, "error": f"could not read UTF-8 Markdown: {exc}"})
+            continue
+        try:
+            parse_frontmatter(text, require_canonical=True)
             continue
         except FrontmatterError:
             pass
-        rel = "/" + p.relative_to(bundle).as_posix()
+        normalized_lines = []
         try:
-            new, keys = repair_frontmatter_text(text)
-            parse_frontmatter(new)
-        except FrontmatterError as exc:
+            new, keys = repair_frontmatter_text(text, normalized_lines=normalized_lines)
+            parse_frontmatter(new, require_canonical=True)
+            if not args.dry_run:
+                p.write_bytes(new.encode("utf-8"))
+        except (FrontmatterError, OSError) as exc:
             unrepaired.append({"path": rel, "error": str(exc)})
             continue
-        if not args.dry_run:
-            p.write_bytes(new.encode("utf-8"))
-        repaired.append({"path": rel, "quoted": keys})
+        entry = {"path": rel, "quoted": keys}
+        if normalized_lines:
+            entry["normalized_unicode_lines"] = normalized_lines
+        repaired.append(entry)
     print(json.dumps({"ok": not unrepaired, "dry_run": bool(args.dry_run), "repaired": repaired,
                       "unrepaired": unrepaired}, indent=2))
     return 0 if not unrepaired else 1
@@ -698,8 +842,11 @@ def main():
     }[args.cmd]
     try:
         return fn(args)
+    except OSError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
     except FrontmatterError as exc:
-        print(json.dumps({"error": "invalid frontmatter", "detail": str(exc),
+        print(json.dumps({"ok": False, "error": "invalid frontmatter", "detail": str(exc),
                           "hint": frontmatter_hint()}))
         return 2
 

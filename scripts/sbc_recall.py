@@ -71,6 +71,9 @@ def main():
         parser.error("a local bundle, subject and count unit are required")
     try:
         card = recall(args.root.resolve(), args.subject.strip(), args.unit.strip())
+    except OSError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 2
     except FrontmatterError as exc:
         print(json.dumps({"error": "invalid frontmatter", "detail": str(exc),
                           "hint": frontmatter_hint()}))
