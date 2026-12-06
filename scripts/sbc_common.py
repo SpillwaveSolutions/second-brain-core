@@ -181,7 +181,7 @@ def parse_frontmatter(text: str, *, lenient: bool = False, require_canonical: bo
                 return _parse_frontmatter_naive(block), body
             raise FrontmatterError("frontmatter is not a YAML mapping")
         if require_canonical:
-            _, fields = _repair_core_strings(block, meta, _body_evidence(block, body), repairing=False)
+            _, fields = _repair_core_strings(block, meta, repairing=False)
             if fields:
                 raise FrontmatterError("legacy string spelling in " + ", ".join(fields))
         return meta, body
@@ -196,30 +196,12 @@ _PLAIN_LINE = re.compile(r"^([ \t]*(?:-[ \t]+)?([A-Za-z0-9_.-]+):[ \t]+)(\S.*?)(
 # The old Core CLI wrote these schema-defined strings verbatim. A successful
 # YAML parse alone cannot distinguish 007 from 7, or a literal # from a comment.
 _STRING_FIELDS = {"title", "author", "description", "status", "timestamp"}
-_EVENT_BODY = re.compile(
-    r"# Write (?P<type>[^\r\n]+)\r?\n\r?\n- actor: `(?P<author>[^\r\n]+)`\r?\n"
-    r"- host: `[^\r\n]*`\r?\n- path: `/[^\r\n]+`\r?\n- type: `(?P=type)`(?:\r?\n)?"
-)
+_INLINE_HASH = re.compile(r"[ \t]+#")
 _LEGACY_STAMP = re.compile(r"^timestamp: [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\r?\nauthor: ", re.M)
 
 
-def _body_evidence(block: str, body: str) -> dict[str, str]:
-    body = body.lstrip("\r\n")
-    event = _EVENT_BODY.fullmatch(body)
-    if event and re.search(r"^type: WriteEvent[ \t]*\r?$", block, re.M):
-        return {"author": event["author"]}
-    heading = re.fullmatch(r"# ([^\r\n]+)(?:\r?\n)?", body)
-    return {"title": heading[1]} if heading else {}
-
-
-def _comment_boundary(raw: str, field: str, evidence: dict, line: int) -> int:
-    """Separate a literal hash from a comment only with independent evidence."""
-    expected = evidence.get(field)
-    if expected == raw:
-        return len(raw)
-    if expected and raw.startswith(expected) and re.match(r"[ \t]+#", raw[len(expected):]):
-        return len(expected)
-    raise FrontmatterError(
+def _ambiguous_hash(field: str, line: int) -> FrontmatterError:
+    return FrontmatterError(
         f"ambiguous # in {field} at line {line}; quote the intended string "
         "and leave any YAML comment outside the quotes"
     )
@@ -231,13 +213,14 @@ def _has_string_fields(meta: dict) -> bool:
             and all(isinstance(meta[k], str) for k in _STRING_FIELDS.intersection(meta)))
 
 
-def _repair_core_strings(block: str, meta, evidence: dict, *, repairing: bool) -> tuple[str, list[str]]:
+def _repair_core_strings(block: str, meta, *, repairing: bool) -> tuple[str, list[str]]:
     """Edit scalar source spans, retaining comments, flow syntax, and the Markdown body."""
     if not isinstance(meta, dict) or not isinstance(meta.get("type"), str) or meta["type"] not in OWNED_TYPES:
         return block, []
     # The old writer put an unquoted UTC timestamp immediately before author.
     # That layout warrants checking, but cannot establish where a comment starts.
-    if not repairing and _has_string_fields(meta) and not _LEGACY_STAMP.search(block):
+    check_types = repairing or not _has_string_fields(meta) or _LEGACY_STAMP.search(block) is not None
+    if not check_types and not _INLINE_HASH.search(block):
         return block, []
     # Inspect tags without constructing dates. OKF accepts date-looking
     # timestamps, but an ordinary YAML reader must still get strings for tags.
@@ -262,6 +245,12 @@ def _repair_core_strings(block: str, meta, evidence: dict, *, repairing: bool) -
             if not isinstance(item, yaml.ScalarNode):
                 raise FrontmatterError(f"{field} at line {line} must contain strings; quote the intended value manually")
             start, end = item.start_mark.index, item.end_mark.index
+            # The old CLI accepted an independent --body. Even an exact copy
+            # of a heading or actor line cannot identify an inline comment.
+            if item.style is None and _INLINE_HASH.match(block, end):
+                raise _ambiguous_hash(field, line)
+            if not check_types:
+                continue
             spelling = block[start:end]
             is_string = item.tag == "tag:yaml.org,2002:str" or (
                 field == "timestamp" and item.tag == "tag:yaml.org,2002:timestamp"
@@ -269,13 +258,7 @@ def _repair_core_strings(block: str, meta, evidence: dict, *, repairing: bool) -
             plain = item.style is None and spelling == item.value and bool(spelling)
             if not plain and (not is_string or item.style is None):
                 raise FrontmatterError(f"ambiguous {field} at line {line}; quote the intended string manually")
-            if not plain:
-                continue
-            comment = re.match(r"[ \t]+#[^\r\n]*", block[end:])
-            if comment:
-                full = (spelling + comment[0]).rstrip(" \t")
-                end = start + _comment_boundary(full, field, evidence, line)
-            if not is_string or end != item.end_mark.index:
+            if not is_string:
                 # An alias refers to the same node as its anchor. Changing an
                 # anchored sequence could also change an unrelated field.
                 if block[node.start_mark.index] in "&!":
@@ -299,8 +282,7 @@ def repair_frontmatter_text(text: str, *, normalized_lines: list[int] | None = N
         return text, []
     if yaml is None:
         raise FrontmatterError("PyYAML is required to verify frontmatter repairs")
-    start, end, body_start = bounds
-    evidence = _body_evidence(text[start:end], text[body_start:])
+    start, end, _ = bounds
     lines = text[start:end].split("\n")
     fixed = []
     while True:
@@ -319,22 +301,18 @@ def repair_frontmatter_text(text: str, *, normalized_lines: list[int] | None = N
         if match is None or match[3][0] in "\"'[{|>&*!":
             return text, []
         raw = match[3]
-        comment = re.search(r"[ \t]+#", raw)
-        value_end = comment.start() if comment else len(raw)
-        value = raw[:value_end]
+        if _INLINE_HASH.search(raw):
+            raise _ambiguous_hash(match[2], line + 1)
         # A syntax error elsewhere can be reported at the next valid key.
         try:
-            _load_okf_yaml(f"k: {value}")
+            _load_okf_yaml(f"k: {raw}")
         except yaml.YAMLError:
-            if comment:
-                field_evidence = evidence if match[1].startswith(match[2] + ":") else {}
-                value_end = _comment_boundary(raw, match[2], field_evidence, line + 1)
-            lines[line] = match[1] + _okf_quote(raw[:value_end]) + raw[value_end:] + match[4]
+            lines[line] = match[1] + _okf_quote(raw) + match[4]
             fixed.append(match[2])
         else:
             return text, []
     block, changed_lines = _normalize_legacy_unicode("\n".join(lines))
-    block, string_keys = _repair_core_strings(block, meta, evidence, repairing=bool(fixed or changed_lines))
+    block, string_keys = _repair_core_strings(block, meta, repairing=bool(fixed or changed_lines))
     fixed.extend(string_keys)
     if normalized_lines is not None:
         normalized_lines.extend(changed_lines)

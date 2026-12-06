@@ -131,6 +131,39 @@ class BundlePreflightTest(unittest.TestCase):
     # Exact synthetic output of sbc_common.py write from b7fe2d66384ce43ce60f7e0fe50c5f1d504656b9.
     legacy = ROOT / "tests/fixtures/legacy-core-write"
 
+    def test_custom_bodies_cannot_authorize_removing_a_hash_suffix(self):
+        # The pinned CLI accepted --body independently of --title and --author,
+        # including a directly authored WriteEvent with the generated body shape.
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            page = bundle / "record.md"
+            cases = [(name, (self.legacy / f"{name}.md").read_bytes())
+                     for name in ("short-title", "partial-title", "direct-event")]
+            # The same ambiguity can already be syntactically valid YAML.
+            parseable = cases[0][1].replace(b"Synthetic:", b"Synthetic")
+            cases.append(("parseable-title", parseable))
+            cases.append(("no-timestamp", b"---\ntype: AgentIdentity\ntitle: Sprint #2\n---\n# Sprint\n"))
+            for name, source in cases:
+                for flags in (["--dry-run"], []):
+                    with self.subTest(case=name, flags=flags):
+                        page.write_bytes(source)
+                        result = self.cli("repair-frontmatter", bundle, *flags)
+                        report = json.loads(result.stdout)
+                        self.assertEqual(result.returncode, 1, report)
+                        self.assertEqual(report["repaired"], [])
+                        self.assertEqual([r["path"] for r in report["unrepaired"]], ["/record.md"])
+                        self.assertIn("quote", report["unrepaired"][0]["error"])
+                        self.assertEqual(page.read_bytes(), source)
+                with self.subTest(case=name, command="validate"):
+                    self.assertEqual(self.cli("validate", bundle).returncode, 1)
+            # Without separating whitespace, the hash belongs to the value.
+            source = cases[0][1].replace(b"probe #2", b"probe#2")
+            page.write_bytes(source)
+            result = self.cli("repair-frontmatter", bundle)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(page.read_bytes(), source.replace(
+                b"title: Synthetic: probe#2", b'title: "Synthetic: probe#2"'))
+
     def test_legacy_cli_pair_retains_values_or_requires_an_owner_decision(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = Path(tmp)
@@ -145,18 +178,19 @@ class BundlePreflightTest(unittest.TestCase):
                 result = self.cli("repair-frontmatter", bundle, *flags)
                 self.assertEqual(result.returncode, 1, result.stdout)
                 report = json.loads(result.stdout)
-                self.assertEqual([r["path"] for r in report["repaired"]], ["/event.md"])
-                self.assertEqual([r["path"] for r in report["unrepaired"]], ["/identities/fixture.md"])
-                self.assertIn("author", report["unrepaired"][0]["error"])
-                self.assertIn("quote", report["unrepaired"][0]["error"])
+                self.assertEqual(report["repaired"], [])
+                problems = {r["path"]: r["error"] for r in report["unrepaired"]}
+                self.assertEqual(set(problems), {"/event.md", "/identities/fixture.md"})
+                self.assertIn("ambiguous # in author", problems["/event.md"])
+                self.assertIn("ambiguous # in title", problems["/identities/fixture.md"])
                 self.assertEqual(identity.read_bytes(), original)
-                if flags:
-                    self.assertEqual(event.read_bytes(), original_event)
-            self.assertEqual(event.read_bytes(), original_event.replace(
-                b"author: Laptop: Fixture #7", b'author: "Laptop: Fixture #7"'))
-            # A file owner supplies the only fact the identity itself cannot establish.
-            resolved = original.replace(b"author: Laptop: Fixture #7", b'author: "Laptop: Fixture #7"')
-            identity.write_bytes(resolved)
+                self.assertEqual(event.read_bytes(), original_event)
+            # Only the file owner can confirm each literal string.
+            unquoted = b"author: Laptop: Fixture #7"
+            quoted = b'author: "Laptop: Fixture #7"'
+            event.write_bytes(original_event.replace(unquoted, quoted))
+            identity.write_bytes(original.replace(unquoted, quoted).replace(
+                b"title: Synthetic: probe #2", b'title: "Synthetic: probe #2"'))
             result = self.cli("repair-frontmatter", bundle)
             self.assertEqual(result.returncode, 0, result.stdout)
             meta, body = parse_frontmatter(identity.read_text())
@@ -205,7 +239,12 @@ class BundlePreflightTest(unittest.TestCase):
                             "---\n\n# Issue #2\n")
             before = self.cli("validate", bundle)
             self.assertEqual(before.returncode, 1, before.stdout)
-            self.assertIn("legacy string spelling", before.stdout)
+            self.assertIn("ambiguous # in title", before.stdout)
+            source = page.read_bytes()
+            result = self.cli("repair-frontmatter", bundle)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertEqual(page.read_bytes(), source)
+            page.write_bytes(source.replace(b"title: Issue #2", b"title: 'Issue #2'"))
             result = self.cli("repair-frontmatter", bundle)
             self.assertEqual(result.returncode, 0, result.stdout)
             meta, _ = parse_frontmatter(page.read_text())
@@ -216,28 +255,28 @@ class BundlePreflightTest(unittest.TestCase):
             self.assertIs(meta["enabled"], False)
             self.assertIn("'Fixture' # human comment", page.read_text())
             self.assertIn('stable] # list comment', page.read_text())
-            valid = b"---\ntype: AgentIdentity\ntitle: Good # human comment\ntags: ['off', '007']\n---\n# Good\n"
+            valid = b"---\ntype: AgentIdentity\ntitle: 'Good' # human comment\ntags: ['off', '007']\n---\n# Good\n"
             page.write_bytes(valid)
             again = self.cli("repair-frontmatter", bundle)
             self.assertEqual(again.returncode, 0, again.stdout)
             self.assertEqual(json.loads(again.stdout)["repaired"], [])
             self.assertEqual(page.read_bytes(), valid)
 
-    def test_legacy_event_keeps_verified_literal_hash_and_trailing_comment(self):
+    def test_legacy_event_keeps_an_explicitly_quoted_actor_and_trailing_comment(self):
         with tempfile.TemporaryDirectory() as tmp:
             page = Path(tmp) / "event.md"
             original = (self.legacy / "event.md").read_bytes()
             source = original.replace(b"author: Laptop: Fixture #7", b"author: Laptop: Fixture #7  # audit note")
             page.write_bytes(source)
             result = self.cli("repair-frontmatter", page.parent)
-            self.assertEqual(result.returncode, 0, result.stdout)
-            self.assertEqual(page.read_bytes(), source.replace(
-                b"author: Laptop: Fixture #7", b'author: "Laptop: Fixture #7"'))
-            stale = source.replace(b"- actor: `Laptop: Fixture #7`", b"- actor: `other fixture`")
-            page.write_bytes(stale)
-            result = self.cli("repair-frontmatter", page.parent)
             self.assertEqual(result.returncode, 1, result.stdout)
-            self.assertEqual(page.read_bytes(), stale)
+            self.assertEqual(page.read_bytes(), source)
+            resolved = source.replace(b"author: Laptop: Fixture #7", b'author: "Laptop: Fixture #7"')
+            page.write_bytes(resolved)
+            result = self.cli("repair-frontmatter", page.parent)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(json.loads(result.stdout)["repaired"], [])
+            self.assertEqual(page.read_bytes(), resolved)
 
     def test_legacy_unconfirmed_comment_or_shared_typed_values_require_review(self):
         with tempfile.TemporaryDirectory() as tmp:
