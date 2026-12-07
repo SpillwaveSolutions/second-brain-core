@@ -510,6 +510,12 @@ class TestApplySafety(unittest.TestCase):
         import sbc_common
         self.assertEqual(len(list(sbc_common.iter_concepts(self.bundle))), 3)
 
+    def test_long_file_names_migrate(self):
+        long = self.bundle / "concepts" / ("n" * 240 + ".md")
+        long.write_text('---\ntype: Concept\ntitle: L\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: Grok Bot: X\n---\n\n# L\n')
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertTrue(report["applied"], report.get("error"))
+
     def test_permissions_are_kept(self):
         m.run(self.bundle, apply=True, now=NOW)
         self.assertEqual((self.bundle / "concepts" / "a.md").stat().st_mode & 0o777, 0o600)
