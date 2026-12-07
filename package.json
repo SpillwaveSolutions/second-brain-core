@@ -4,7 +4,8 @@
   "private": true,
   "description": "Second Brain Core \u2014 Claude Code / Grok Build / Codex plugin",
   "scripts": {
-    "test": "python3 tests/test_sbc.py && python3 tests/test_okf_v03.py && python3 tests/test_recall_contract.py",
+    "test": "python3 tests/test_sbc.py && python3 tests/test_okf_v03.py && python3 tests/test_recall_contract.py && python3 tests/test_okf_migrate.py",
+    "migrate:plan": "python3 scripts/okf_migrate.py plan --bundle sample-knowledge --summary",
     "validate": "python3 scripts/sbc_common.py validate --bundle sample-knowledge",
     "init": "python3 scripts/sbc_common.py init-bundle --bundle sample-knowledge --title \"Second Brain Core\" --catalogs \"concepts,packs\""
   },

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- One-pass bundle migration to OKF v0.3 (planning-board #363, #364, #365):
+  `scripts/okf_migrate.py detect|plan|apply`. It repairs frontmatter,
+  strips subdirectory index frontmatter, dates `log.md`, and moves
+  provenance to `generated`/`verified`. Each file is checked for lossless
+  readback before it is written; anything doubtful is held, unchanged, in
+  the report. See `docs/MIGRATION.md`.
 - YAML-safe frontmatter (planning-board#363, OKF v0.3 section 4). Writers
   quote every value that a YAML parser would misread, such as
   `Grok Bot: X`, a leading dash, `yes`, or `0.2`. The rule lives in

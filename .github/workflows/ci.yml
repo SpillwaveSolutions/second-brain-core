@@ -28,5 +28,6 @@ jobs:
           python3 tests/test_legacy_migration.py --verify-writer "$RUNNER_TEMP/legacy-core/scripts/sbc_common.py"
           python3 tests/test_recall_contract.py
           python3 tests/test_three_host_hooks.py
+          python3 tests/test_okf_migrate.py
       - name: Validate sample-knowledge
         run: python3 scripts/sbc_common.py validate --bundle sample-knowledge
