@@ -7,6 +7,7 @@ tags:
   - northstar
 links:
   - target: /concepts/northstar-concept.md
+    to: /concepts/northstar-concept.md
     rel: related_to
 generated:
   by: grok-bot/second-brain-core
@@ -18,3 +19,7 @@ x-sbc-legacy:
 # Northstar Agent Identity
 
 Fictional writer identity for the sample second-brain graph.
+
+## Related
+
+- related_to: [northstar-concept](/concepts/northstar-concept.md)

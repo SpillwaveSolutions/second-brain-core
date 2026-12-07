@@ -24,8 +24,9 @@ nothing.
 | `index` | #364 | `index.md` below the bundle root loses its frontmatter. A missing `# heading` comes from `title`. The root index is left for #368. |
 | `log` | #364 | `log.md` loses its frontmatter and gets `## YYYY-MM-DD` headings, newest first. Text before the first entry stays under the title. |
 | `trust` | #365 | `timestamp` and `author` become `generated: {by, at}`. `verified: true` becomes a current event by `okf-migrate/0.3`, so readers report it as machine-confirmed. `verified: false` and boolean `generated` leave no event. |
+| `edges` | #369 | Each `links` entry gets both `target` and `to` (same value) for one release. Every in-bundle edge that the body does not link yet gets a plain body link under `## Related`, so OKF-only readers see it. Lines are only added. An entry whose `target` and `to` disagree is held. |
 
-Pick steps with `--steps yaml,index`. The default runs all four.
+Pick steps with `--steps yaml,index`. The default runs all five.
 
 ## What a legacy value means
 

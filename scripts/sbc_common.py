@@ -19,6 +19,7 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from okf_v03 import dump_frontmatter as _okf_dump_frontmatter, quote as _okf_quote  # noqa: E402
+from okf_edges import body_link_targets, edge_target, mirror_body, strip_mirror, transition_links  # noqa: E402
 
 
 OWNED_TYPES = {
@@ -496,6 +497,11 @@ def bundle_root(path: Path) -> Path:
 
 def write_concept(path: Path, meta: dict, body: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(meta.get("links"), list):
+        # #369: both target and to for one release, and a body link per in-bundle edge.
+        meta = dict(meta)
+        meta["links"] = transition_links(meta["links"])
+        body, _ = mirror_body(body, meta["links"])
     content = dump_frontmatter(meta) + "\n" + body.rstrip() + "\n"
     path.write_text(content, encoding="utf-8")
     return path
@@ -696,7 +702,17 @@ def cmd_write(args) -> int:
     }
     if args.tags:
         meta["tags"] = [t.strip() for t in args.tags.split(",") if t.strip()]
+    links = []
+    for spec in getattr(args, "link", None) or []:
+        rel, sep, target = spec.partition(":")
+        if not sep or not rel.strip() or not target.strip().startswith("/"):
+            raise SystemExit(f"--link must be REL:/path.md, got {spec!r}")
+        links.append({"target": target.strip(), "rel": rel.strip()})
     body = args.body or f"# {args.title}\n"
+    if links:
+        # Shape the edges before the save-trap comparison, so a resave is a no-op.
+        meta["links"] = transition_links(links)
+        body, _ = mirror_body(body, meta["links"])
     meta = carry_trust(dest, meta, body, author)
     write_concept(dest, meta, body)
     catalog_index(bundle, folder, folder.replace("-", " ").title())
@@ -797,7 +813,7 @@ def cmd_validate(args) -> int:
             errors.append(f"{rel}: missing title")
         for link in meta.get("links") or []:
             if isinstance(link, dict):
-                target = link.get("target")
+                target = edge_target(link)
                 if isinstance(target, str) and target.startswith("/") and not (bundle / target.lstrip("/")).exists():
                     errors.append(f"{rel}: broken link {target}")
     result = {"ok": len(errors) == 0, "concepts": len(seen), "errors": errors}
@@ -916,7 +932,7 @@ def render_context_pack(root: str, included: list[str], concepts: dict, hops: in
         lines.append(f"## {c['meta'].get('title')} (`{c['meta'].get('type')}`)")
         lines.append(f"Path: `{p}` | Trust: {trust_tier(c['meta'])}")
         if p == root:
-            body = (c.get("body") or "").strip()
+            body = strip_mirror(c.get("body") or "", c["meta"].get("links")).strip()
             if body:
                 lines.append("")
                 lines.append(body)
@@ -941,12 +957,11 @@ def pack_paths(root, concepts, hops, max_nodes):
             return []
         out = []
         for link in c["meta"].get("links") or []:
-            if isinstance(link, dict) and link.get("target"):
-                out.append(link["target"])
-            elif isinstance(link, str):
-                out.append(link)
-        for m in re.findall(r"\(/[^\)]+\.md\)", c["body"]):
-            out.append(m[1:-1])
+            target = edge_target(link)
+            if target:
+                out.append(target)
+        # Body links, absolute or relative, are edges too (OKF section 6.1, #369).
+        out.extend(sorted(body_link_targets(c["body"], path)))
         return out
 
     included = []
@@ -1063,6 +1078,13 @@ def main():
     w.add_argument("--author", default="")
     w.add_argument("--tags", default="")
     w.add_argument("--body", default="")
+    w.add_argument(
+        "--link",
+        action="append",
+        default=[],
+        metavar="REL:/PATH.md",
+        help="typed edge, repeatable; also written as a body link (#369)",
+    )
     w.add_argument("--no-event", action="store_true")
 
     v = sub.add_parser("validate")

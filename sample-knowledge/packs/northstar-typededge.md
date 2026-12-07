@@ -4,6 +4,7 @@ title: Northstar TypedEdge
 status: active
 links:
   - target: /concepts/northstar-concept.md
+    to: /concepts/northstar-concept.md
     rel: related_to
 generated:
   by: grok-bot/second-brain-core
@@ -19,3 +20,7 @@ Fictional directed relationship between concepts used in the sample ContentPack.
 ## Notes
 
 This is demo data for `/sbc-pack`.
+
+## Related
+
+- related_to: [northstar-concept](/concepts/northstar-concept.md)

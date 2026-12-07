@@ -96,6 +96,12 @@ def restore(new_meta: dict) -> dict:
     if "verified" in legacy:
         meta.pop("verified", None)
     meta.update(legacy)
+    if isinstance(meta.get("links"), list):
+        # Undo the edges step: drop the transition key when it repeats target.
+        meta["links"] = [
+            {k: v for k, v in l.items() if not (k == "to" and l.get("target") == v)} if isinstance(l, dict) else l
+            for l in meta["links"]
+        ]
     return meta
 
 
@@ -147,8 +153,8 @@ class TestLegacyValues(unittest.TestCase):
                 "  - target: /concepts/b.md\n    rel: related_to---\n\n# T\n")
         new, _ = self.migrate(text)
         meta, body = self.read_new(new)
-        self.assertEqual(meta["links"], [{"target": "/concepts/b.md", "rel": "related_to"}])
-        self.assertEqual(body.lstrip("\n"), "# T\n")
+        self.assertEqual(meta["links"], [{"target": "/concepts/b.md", "to": "/concepts/b.md", "rel": "related_to"}])
+        self.assertEqual(body.lstrip("\n"), "# T\n\n## Related\n\n- related_to: [b](/concepts/b.md)\n")
 
     def test_unplaceable_line_is_held(self):
         text = "---\ntype: Concept\ntitle: A: B\nnested:\n  deeper:\n    - x\n---\n"
@@ -272,7 +278,10 @@ class TestLegacySimulation(unittest.TestCase):
                 continue
             migrated += 1
             nblock, nbody = m.split_frontmatter(new)
-            self.assertEqual(nbody, body)
+            # The edges step only appends a ## Related mirror; the old body is a prefix.
+            self.assertTrue(nbody.startswith(body.rstrip("\n")), f"record {i}")
+            extra = nbody[len(body.rstrip("\n")):].strip()
+            self.assertTrue(not extra or extra.startswith("## Related"), f"record {i}")
             new_meta = m.strict_read(nblock)
             want = {k: v for k, v in old.items() if v is not None and v != []}
             got = {k: v for k, v in restore(new_meta).items() if v != []}
@@ -330,7 +339,7 @@ class TestBundleRun(unittest.TestCase):
         self.assertEqual(plan.returncode, 0, plan.stdout)
         self.assertEqual({p: p.read_bytes() for p in self.bundle.rglob("*.md")}, before, "plan must not write")
         report = json.loads(plan.stdout)
-        self.assertEqual(report["by_step"], {"index": 1, "log": 1, "trust": 2, "yaml": 1})
+        self.assertEqual(report["by_step"], {"edges": 1, "index": 1, "log": 1, "trust": 2, "yaml": 1})
         applied = self.cli("apply")
         self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
         self.assertTrue(json.loads(applied.stdout)["retrieval_check"]["ok"])
