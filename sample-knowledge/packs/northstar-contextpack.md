@@ -2,11 +2,14 @@
 type: ContextPack
 title: Northstar ContextPack
 status: active
-timestamp: 2026-08-14T00:00:00Z
-author: "Grok Bot: Second Brain Core"
 links:
   - target: /concepts/northstar-concept.md
     rel: documents
+generated:
+  by: grok-bot/second-brain-core
+  at: "2026-08-14T00:00:00Z"
+x-sbc-legacy:
+  author: "Grok Bot: Second Brain Core"
 ---
 
 # Northstar ContextPack

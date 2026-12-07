@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 
 from sbc_common import (FrontmatterError, TINY_HOPS, TINY_MAX_NODES, estimate_tokens, frontmatter_hint, iter_concepts, pack_paths,
-                        render_pack_summary, render_with_count, resolve_pack_budget)
+                        render_pack_summary, render_with_count, resolve_pack_budget, trust_tier)
 
 
 def recall(bundle, subject, unit):
@@ -36,7 +36,8 @@ def recall(bundle, subject, unit):
     if estimate_tokens(summary) > budget:
         return card
     return dict(answer=answer, source=f"{seed.lstrip('/')}:{number}", fit="high", next="stay",
-                pack=dict(hops=TINY_HOPS, nodes=len(included), tokens=tokens, budget=budget))
+                pack=dict(hops=TINY_HOPS, nodes=len(included), tokens=tokens, budget=budget),
+                trust=trust_tier(concepts[seed]["meta"]))
 
 
 # A count must modify the requested unit. Other numbers on the line are unrelated.

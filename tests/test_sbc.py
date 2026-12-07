@@ -135,7 +135,7 @@ def test_write_quotes_colon_author_and_tricky_title():
         meta = yaml.safe_load(text.split("---", 2)[1])
         assert meta["title"] == title, meta
         assert meta["tags"] == ["🪐\x7f", "ok"], meta
-        for ev in (bundle / "write-events").glob("*.md"):
+        for ev in (bundle / "write-events").glob("1*.md"):
             yaml.safe_load(ev.read_text(encoding="utf-8").split("---", 2)[1])
         r = run("validate", "--bundle", str(bundle))
         assert r.returncode == 0, r.stdout + r.stderr

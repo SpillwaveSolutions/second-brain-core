@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -505,11 +506,31 @@ def catalog_index(bundle: Path, folder: str, title: str) -> None:
     d.mkdir(parents=True, exist_ok=True)
     idx = d / "index.md"
     if not idx.exists():
-        write_concept(
-            idx,
-            {"type": "Index", "title": title, "timestamp": now_iso()},
-            f"# {title}\n\nCatalog of `{folder}` concepts.\n",
-        )
+        # OKF v0.3 section 8: an index below the bundle root has no frontmatter (#364).
+        idx.write_text(f"# {title}\n\nCatalog of `{folder}` concepts.\n", encoding="utf-8")
+
+
+def append_log(bundle: Path, line: str) -> None:
+    """Add a dated entry to log.md: no frontmatter, newest date first (OKF v0.3 section 9, #364)."""
+    log = bundle / "log.md"
+    stamp = now_iso()
+    day = stamp[:10]
+    entry = f"- {stamp} {line}"
+    if not log.exists():
+        log.write_text(f"# Log\n\n## {day}\n\n{entry}\n", encoding="utf-8")
+        return
+    text = log.read_text(encoding="utf-8")
+    heading = f"## {day}"
+    if heading + "\n" in text:
+        head, _, rest = text.partition(heading + "\n")
+        rest = rest.lstrip("\n")
+        text = f"{head}{heading}\n\n{entry}\n{rest}"
+    else:
+        match = re.search(r"^## \d{4}-\d{2}-\d{2}\s*$", text, re.M)
+        cut = match.start() if match else len(text)
+        before = text[:cut].rstrip("\n") + "\n\n"
+        text = f"{before}{heading}\n\n{entry}\n\n{text[cut:]}".rstrip("\n") + "\n"
+    log.write_text(text, encoding="utf-8")
 
 
 def emit_write_event(bundle: Path, *, author: str, typ: str, dest: Path, host: str) -> Path | None:
@@ -524,9 +545,8 @@ def emit_write_event(bundle: Path, *, author: str, typ: str, dest: Path, host: s
             "type": "WriteEvent",
             "title": f"write {typ} {dest.name}",
             "status": "recorded",
-            "timestamp": now_iso(),
-            "author": author,
             "tags": ["write-event", typ.lower()],
+            "generated": {"by": author, "at": now_iso()},
             "links": [{"target": rel, "rel": "documents"}],
         },
         (
@@ -539,6 +559,96 @@ def emit_write_event(bundle: Path, *, author: str, typ: str, dest: Path, host: s
     )
     catalog_index(bundle, "write-events", "Write Events")
     return ev
+
+
+_MEANING_SKIP = {"generated", "verified", "timestamp", "author"}
+
+
+def carry_trust(dest: Path, meta: dict, body: str, author: str) -> dict:
+    """Set generated {by, at} (OKF v0.3 section 5.2, #365).
+
+    generated.at moves only when the meaning changes. Saving the same
+    content again, or recording a review, keeps it, so earlier reviews stay
+    current. Existing verified events and x- keys are kept.
+    """
+    previous, old_body = {}, None
+    if dest.exists():
+        previous, old_body = parse_frontmatter(dest.read_text(encoding="utf-8"))
+    same = (
+        old_body is not None
+        and old_body.strip() == body.strip()
+        and {k: v for k, v in previous.items() if k not in _MEANING_SKIP and not str(k).startswith("x-")}
+        == {k: v for k, v in meta.items() if k not in _MEANING_SKIP}
+    )
+    old_gen = previous.get("generated") if isinstance(previous.get("generated"), dict) else None
+    if same and old_gen and old_gen.get("at"):
+        meta["generated"] = old_gen
+    else:
+        meta["generated"] = {"by": author, "at": now_iso()}
+    for key, value in previous.items():
+        if key == "verified" and isinstance(value, list):
+            meta["verified"] = value
+        elif str(key).startswith("x-") and key not in meta:
+            meta[key] = value
+    return meta
+
+
+TIERS = ("human-reviewed", "machine-confirmed", "unverified")
+
+
+def trust_tier(meta: dict) -> str:
+    """OKF v0.3 section 5.3: only events at or after generated.at count."""
+    gen = meta.get("generated")
+    gen_at = _parse_moment(gen.get("at")) if isinstance(gen, dict) else None
+    current = []
+    events = meta.get("verified")
+    for event in events if isinstance(events, list) else []:
+        if not isinstance(event, dict) or not event.get("by") or not event.get("at"):
+            continue
+        at = _parse_moment(event["at"])
+        if at is None or (gen_at is not None and at < gen_at):
+            continue
+        current.append(str(event["by"]))
+    if any(by.startswith("human:") for by in current):
+        return "human-reviewed"
+    if current:
+        return "machine-confirmed"
+    return "unverified"
+
+
+def _parse_moment(value):
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        text += "T00:00:00+00:00"
+    try:
+        moment = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def cmd_verify(args) -> int:
+    """Record a review as a verified event. Never moves generated.at."""
+    author = resolve_author(getattr(args, "author", "") or None)
+    by = args.by or author
+    if by.startswith("human:") and by != author:
+        print(json.dumps({"ok": False, "error": f"only the human session {by} may record {by}",
+                          "hint": "an agent records its own actor; a person signs with SECOND_BRAIN_IDENTITY=human:<id>"}))
+        return 1
+    if by != author:
+        print(json.dumps({"ok": False, "error": f"verified.by must be the session actor {author}"}))
+        return 1
+    bundle = resolve_bundle(args.bundle)
+    dest = bundle / args.path.lstrip("/")
+    meta, body = parse_frontmatter(dest.read_text(encoding="utf-8"))
+    events = meta.get("verified") if isinstance(meta.get("verified"), list) else []
+    events.append({"by": by, "at": now_iso()})
+    meta["verified"] = events
+    write_concept(dest, meta, body)
+    print(json.dumps({"ok": True, "path": str(dest), "tier": trust_tier(meta)}))
+    return 0
 
 
 def cmd_init(args) -> int:
@@ -554,9 +664,8 @@ def cmd_init(args) -> int:
         },
         f"# {args.title}\n\nShared second-brain bundle. Progressive disclosure starts here.\n",
     )
-    log = bundle / "log.md"
-    if not log.exists():
-        log.write_text(f"# Log\n\n- {now_iso()} — bundle initialized\n", encoding="utf-8")
+    if not (bundle / "log.md").exists():
+        append_log(bundle, "bundle initialized")
     for cat in catalogs:
         catalog_index(bundle, cat.strip(), cat.strip().replace("-", " ").title())
     print(json.dumps({"ok": True, "bundle": str(bundle), "catalogs": catalogs}))
@@ -584,12 +693,11 @@ def cmd_write(args) -> int:
         "type": typ,
         "title": args.title,
         "status": args.status or "active",
-        "timestamp": now_iso(),
-        "author": author,
     }
     if args.tags:
         meta["tags"] = [t.strip() for t in args.tags.split(",") if t.strip()]
     body = args.body or f"# {args.title}\n"
+    meta = carry_trust(dest, meta, body, author)
     write_concept(dest, meta, body)
     catalog_index(bundle, folder, folder.replace("-", " ").title())
     event = None
@@ -806,7 +914,7 @@ def render_context_pack(root: str, included: list[str], concepts: dict, hops: in
     for p in included:
         c = concepts[p]
         lines.append(f"## {c['meta'].get('title')} (`{c['meta'].get('type')}`)")
-        lines.append(f"Path: `{p}`")
+        lines.append(f"Path: `{p}` | Trust: {trust_tier(c['meta'])}")
         if p == root:
             body = (c.get("body") or "").strip()
             if body:
@@ -980,6 +1088,12 @@ def main():
         help="Print compact card-friendly markdown. Bodies off. Fail-closed budget.",
     )
 
+    vf = sub.add_parser("verify", help="Record a review (OKF v0.3 verified event)")
+    vf.add_argument("--bundle", default="")
+    vf.add_argument("--path", required=True)
+    vf.add_argument("--author", default="")
+    vf.add_argument("--by", default="")
+
     r = sub.add_parser("repair-frontmatter", help="Recover legacy string values and report ambiguous frontmatter")
     r.add_argument("--bundle", default="")
     r.add_argument("--dry-run", action="store_true")
@@ -991,6 +1105,7 @@ def main():
         "validate": cmd_validate,
         "pack": cmd_pack,
         "repair-frontmatter": cmd_repair_frontmatter,
+        "verify": cmd_verify,
     }[args.cmd]
     try:
         return fn(args)

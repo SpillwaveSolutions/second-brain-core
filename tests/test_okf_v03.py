@@ -225,7 +225,7 @@ class BundlePreflightTest(unittest.TestCase):
             self.assertEqual(load(identity.read_text())["tags"], ["off", "007", "stable"])
             self.assertEqual(load(identity.read_text())["title"], "Synthetic: probe #2")
             for path in (identity, event):
-                self.assertEqual(load(path.read_text())["author"], "Laptop: Fixture #7")
+                self.assertEqual(load(path.read_text())["generated"]["by"], "Laptop: Fixture #7")
             result = self.cli("repair-frontmatter", bundle)
             self.assertEqual(result.returncode, 0, result.stdout)
             self.assertEqual(json.loads(result.stdout)["repaired"], [])

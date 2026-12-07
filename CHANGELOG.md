@@ -8,6 +8,14 @@
   provenance to `generated`/`verified`. Each file is checked for lossless
   readback before it is written; anything doubtful is held, unchanged, in
   the report. See `docs/MIGRATION.md`.
+- Writers emit OKF v0.3 shapes (#364, #365). Folder `index.md` pages and
+  `log.md` carry no frontmatter; the log gets `## YYYY-MM-DD` headings,
+  newest first. `write` records `generated: {by, at}` instead of
+  `timestamp` and `author`, and keeps `generated.at` when the meaning is
+  unchanged, so a review stays current. New `verify` records a review; an
+  agent cannot record a `human:` event. Context packs and recall JSON
+  report the trust tier (unverified, machine-confirmed, human-reviewed).
+  sample-knowledge is migrated.
 - YAML-safe frontmatter (planning-board#363, OKF v0.3 section 4). Writers
   quote every value that a YAML parser would misread, such as
   `Grok Bot: X`, a leading dash, `yes`, or `0.2`. The rule lives in
