@@ -80,6 +80,22 @@ class Writers(unittest.TestCase):
         self.assertEqual(len(changed["verified"]), 1, "history is kept")
         self.assertEqual(trust_tier(changed), "unverified")
 
+    def test_edit_in_the_same_second_as_a_review_is_unverified(self):
+        self.write()
+        path = self.bundle / "concepts" / "a.md"
+        text = path.read_text()
+        meta = parse_frontmatter(text)[0]
+        # A review stamped in the future second covers any edit made "now".
+        import sbc_common
+        future = sbc_common.now_iso()
+        text = text.replace("---\n\n", f'verified:\n  - by: x/y\n    at: "{future}"\n---\n\n', 1) \
+            if "verified" not in meta else text
+        path.write_text(text)
+        self.assertEqual(trust_tier(parse_frontmatter(path.read_text())[0]), "machine-confirmed")
+        changed = self.write(body="# A\n\nEdited in the same second.\n")
+        self.assertGreater(changed["generated"]["at"], future)
+        self.assertEqual(trust_tier(changed), "unverified")
+
     def test_agent_cannot_record_human(self):
         self.write()
         r = cli("verify", "--bundle", str(self.bundle), "--path", "/concepts/a.md", "--by", "human:rick")

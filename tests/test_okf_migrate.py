@@ -8,6 +8,7 @@ values the old reader saw, with nothing lost.
 from __future__ import annotations
 
 import json
+import os
 import random
 import shutil
 import subprocess
@@ -32,7 +33,7 @@ NOW = "2026-12-07T00:00:00Z"
 
 
 def ctx(**kw):
-    base = {"steps": set(m.STEPS), "actor_map": {}, "now": NOW, "unmapped": Counter()}
+    base = {"steps": set(m.STEPS), "actor_map": {}, "now": NOW, "unmapped": Counter(), "layout_accepted": []}
     base.update(kw)
     return base
 
@@ -88,6 +89,8 @@ def restore(new_meta: dict) -> dict:
     meta = dict(new_meta)
     legacy = dict(meta.pop(m.LEGACY_KEY, {}) or {})
     legacy.pop("comments", None)
+    for key in legacy.pop("null_keys", []):
+        meta[key] = None
     gen = meta.get("generated")
     if isinstance(gen, dict) and ("author" in legacy or "timestamp" in legacy or set(gen) == {"by", "at"}):
         del meta["generated"]
@@ -112,16 +115,19 @@ class TestLegacyValues(unittest.TestCase):
         for author in ("Grok Bot: Articles", "Laptop: Articles"):
             text = (f"---\ntype: Concept\ntitle: T\nstatus: draft\ntimestamp: 2026-08-14T12:00:00Z\n"
                     f"author: {author}\ntags:\n  - a\n---\n\n# T\n")
-            new, rec = self.migrate(text)
+            with self.assertRaises(m.Held):
+                self.migrate(text)  # bytes alone cannot rule out a multi-line author
+            new, rec = self.migrate(text, writer="brain")
             meta, body = self.read_new(new)
             self.assertEqual(meta["generated"], {"by": author, "at": "2026-08-14T12:00:00Z"})
+            self.assertEqual(meta["tags"], ["a"])
             self.assertNotIn("author", meta)
             self.assertEqual(body.lstrip("\n"), "# T\n")
-            self.assertEqual(rec["read"], "lines")
             self.assertIn("yaml", rec["steps"])
+            self.assertIn("--writer brain: tags and links", " ".join(rec["notes"]))
 
     def test_actor_map_keeps_the_display_name(self):
-        text = "---\ntype: Concept\ntitle: T\ntimestamp: 2026-08-14T12:00:00Z\nauthor: Grok Bot: Articles\n---\n"
+        text = "---\ntype: Concept\ntitle: T\nstatus: draft\ntimestamp: 2026-08-14T12:00:00Z\nauthor: Grok Bot: Articles\n---\n"
         new, _ = self.migrate(text, actor_map={"Grok Bot: Articles": "grok-bot/content-media"})
         meta, _ = self.read_new(new)
         self.assertEqual(meta["generated"]["by"], "grok-bot/content-media")
@@ -130,13 +136,22 @@ class TestLegacyValues(unittest.TestCase):
     def test_line_reader_keeps_text_tags_as_text(self):
         text = ("---\ntype: Concept\ntitle: Off: 007\ntimestamp: 2026-08-14T12:00:00Z\nauthor: A: B\n"
                 "tags:\n  - off\n  - 007\n  - yes\n---\n")
-        new, _ = self.migrate(text)
+        new, _ = self.migrate(text.replace("timestamp:", "status: draft\ntimestamp:"), writer="brain")
         meta, _ = self.read_new(new)
         self.assertEqual(meta["tags"], ["off", "007", "yes"])
         self.assertEqual(meta["title"], "Off: 007")
 
+    def test_old_cli_hash_is_held(self):
+        # The old CLI wrote "Pick #2 # chosen" verbatim: title or comment? Unknowable.
+        text = "---\ntype: Concept\ntitle: Pick #2 # chosen\nstatus: draft\ntimestamp: 2026-01-01T00:00:00Z\nauthor: x/y\n---\n"
+        with self.assertRaises(m.Held):
+            self.migrate(text)
+        with self.assertRaises(m.Held):
+            self.migrate(text, writer="brain")
+
     def test_yaml_comment_text_is_kept(self):
-        text = "---\ntype: Concept\ntitle: Pick #2 # chosen\ntimestamp: 2026-01-01T00:00:00Z\nauthor: x/y\n---\n"
+        # Authored YAML (not the old CLI layout) is authoritative, comments included.
+        text = '---\ntype: Article\ntitle: Pick #2 # chosen\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: x/y\n---\n'
         new, _ = self.migrate(text)
         meta, _ = self.read_new(new)
         self.assertEqual(meta["title"], "Pick")  # what every old reader returned
@@ -145,10 +160,8 @@ class TestLegacyValues(unittest.TestCase):
     def test_glued_closing_fence(self):
         text = ("---\ntype: Concept\ntitle: T\ntimestamp: 2026-01-01T00:00:00Z\nauthor: x/y\nlinks:\n"
                 "  - target: /concepts/b.md\n    rel: related_to---\n\n# T\n")
-        new, _ = self.migrate(text)
-        meta, body = self.read_new(new)
-        self.assertEqual(meta["links"], [{"target": "/concepts/b.md", "rel": "related_to"}])
-        self.assertEqual(body.lstrip("\n"), "# T\n")
+        with self.assertRaises(m.Held):  # where the frontmatter ends is not provable
+            self.migrate(text, writer="brain")
 
     def test_unplaceable_line_is_held(self):
         text = "---\ntype: Concept\ntitle: A: B\nnested:\n  deeper:\n    - x\n---\n"
@@ -169,7 +182,7 @@ class TestTrust(unittest.TestCase):
         return m.strict_read(m.split_frontmatter(new)[0])
 
     def test_verified_true_is_carried_forward_not_human(self):
-        meta = self.meta_after("---\ntype: Concept\ntitle: T\ntimestamp: 2026-01-01T00:00:00Z\n"
+        meta = self.meta_after('---\ntype: Concept\ntitle: T\ntimestamp: "2026-01-01T00:00:00Z"\n'
                                "author: x/y\nverified: true\ngenerated: true\n---\n")
         self.assertEqual(meta["verified"], [{"by": m.MIGRATION_ACTOR, "at": "2026-01-01T00:00:00Z"}])
         self.assertFalse(any(e["by"].startswith("human:") for e in meta["verified"]))
@@ -182,7 +195,7 @@ class TestTrust(unittest.TestCase):
         self.assertEqual(meta[m.LEGACY_KEY], {"verified": False})
 
     def test_no_author_keeps_timestamp(self):
-        meta = self.meta_after("---\ntype: Concept\ntitle: T\ntimestamp: 2026-01-01T00:00:00Z\n---\n")
+        meta = self.meta_after('---\ntype: Concept\ntitle: T\ntimestamp: "2026-01-01T00:00:00Z"\n---\n')
         self.assertEqual(meta.get("timestamp"), "2026-01-01T00:00:00Z")
         self.assertNotIn("generated", meta)
 
@@ -192,13 +205,15 @@ class TestIndexAndLog(unittest.TestCase):
     def test_subdirectory_index_loses_frontmatter_only(self):
         text = "---\ntype: Index\ntitle: concepts\ntimestamp: 2026-01-01T00:00:00Z\n---\n\n# concepts\n\n- [A](/concepts/a.md)\n"
         new, rec = m.migrate_text("/concepts/index.md", text, ctx())
-        self.assertEqual(new, "# concepts\n\n- [A](/concepts/a.md)\n")
+        self.assertEqual(new, '# concepts\n\n- [A](/concepts/a.md)\n\n'
+                              '<!-- x-sbc-legacy: {"timestamp": "2026-01-01T00:00:00Z", "type": "Index"} -->\n')
         self.assertEqual(rec["steps"], ["index"])
+        self.assertEqual(rec["dropped_keys"], ["title"])
 
     def test_index_without_heading_gets_title(self):
         text = "---\ntype: Index\ntitle: Packs\ndescription: Context packs\n---\n- [A](/packs/a.md)\n"
         new, _ = m.migrate_text("/packs/index.md", text, ctx())
-        self.assertEqual(new, "# Packs\n\nContext packs\n\n- [A](/packs/a.md)\n")
+        self.assertEqual(new, '# Packs\n\nContext packs\n\n- [A](/packs/a.md)\n\n<!-- x-sbc-legacy: {"type": "Index"} -->\n')
 
     def test_root_index_is_left_to_ticket_368(self):
         text = '---\nokf_version: "0.2"\ntitle: Brain\n---\n\n# Brain\n'
@@ -256,47 +271,26 @@ class TestLegacySimulation(unittest.TestCase):
             writer = rng.choice([old_brain_dump, quoting_brain_dump])
             yield i, meta, writer(meta) + f"\n# Body {i}\n\nText with --- inside.\n"
 
-    def test_old_reader_view_survives(self):
+    def test_writer_input_survives_or_is_held(self):
+        """The oracle is the typed mapping each writer was given."""
         migrated = held = 0
-        for i, _, text in self.records():
-            block, body = m.split_frontmatter(text)
+        for i, meta, text in self.records():
+            want = {k: v for k, v in meta.items() if v not in ([], None)}
             try:
-                old, _ = m.legacy_read(block)
-            except m.Held:
-                held += 1
-                continue
-            try:
-                new, _ = m.migrate_text(f"/concepts/c{i}.md", text, ctx())
+                new, _ = m.migrate_text(f"/concepts/c{i}.md", text, ctx(writer="brain"))
             except m.Held:
                 held += 1
                 continue
             migrated += 1
             nblock, nbody = m.split_frontmatter(new)
-            self.assertEqual(nbody, body)
-            new_meta = m.strict_read(nblock)
-            want = {k: v for k, v in old.items() if v is not None and v != []}
-            got = {k: v for k, v in restore(new_meta).items() if v != []}
-            self.assertEqual(got, want, f"record {i}")
-            again, rec = m.migrate_text(f"/concepts/c{i}.md", new, ctx())
+            self.assertEqual(nbody, m.split_frontmatter(text)[1])
+            # The old writer spelled an empty list as an empty key (YAML null).
+            got = {k: v for k, v in restore(m.strict_read(nblock)).items() if v not in ([], None)}
+            self.assertEqual(json.dumps(got, sort_keys=True), json.dumps(want, sort_keys=True), f"record {i}")
+            again, _ = m.migrate_text(f"/concepts/c{i}.md", new, ctx(writer="brain"))
             self.assertEqual(again, new, f"record {i} is not idempotent")
-        self.assertGreater(migrated, 250)
-        # Only records the old reader itself could not place are held.
-        self.assertLess(held, 50)
-
-    def test_writer_intent_survives_for_colon_values(self):
-        """For the shapes the old writers produced, the value is what they were given."""
-        for i, meta, text in self.records(120, seed=7):
-            if any(isinstance(v, str) and (" #" in v or v[:1] in "-?[{&*!|@%\"'") for v in
-                   [meta["title"], *meta["tags"]]):
-                continue  # YAML itself gave these another meaning before the migration
-            if text.startswith(old_brain_dump(meta)[:20]) and m.legacy_read(m.split_frontmatter(text)[0])[1] == "yaml":
-                continue
-            new, _ = m.migrate_text("/concepts/x.md", text, ctx())
-            got = m.strict_read(m.split_frontmatter(new)[0])
-            if "{" in meta["title"] or "[" in meta["title"]:
-                continue
-            self.assertEqual(got["title"], meta["title"])
-            self.assertEqual(got["generated"]["by"], meta["author"])
+        print(f"\nsimulation: {migrated} migrated, {held} held", file=sys.stderr)
+        self.assertGreater(migrated, 100)
 
 
 @unittest.skipIf(m is None, "PyYAML is required")
@@ -309,10 +303,10 @@ class TestBundleRun(unittest.TestCase):
         (b / "concepts" / "index.md").write_text("---\ntype: Index\ntitle: concepts\n---\n\n# concepts\n")
         (b / "log.md").write_text("# Log\n\n- 2026-01-02: two\n- 2026-01-01: one\n")
         (b / "concepts" / "a.md").write_text(
-            "---\ntype: Concept\ntitle: A\ntimestamp: 2026-01-01T00:00:00Z\nauthor: Grok Bot: X\nlinks:\n"
+            '---\ntype: Concept\ntitle: A\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: Grok Bot: X\nlinks:\n'
             "  - target: /concepts/b.md\n    rel: related_to\n---\n\n# A\n")
         (b / "concepts" / "b.md").write_text(
-            "---\ntype: Concept\ntitle: B\ntimestamp: 2026-01-01T00:00:00Z\nauthor: x/y\nverified: true\n---\n\n# B\n")
+            '---\ntype: Concept\ntitle: B\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: x/y\nverified: true\n---\n\n# B\n')
         self.bundle = b
 
     def tearDown(self):
@@ -338,10 +332,12 @@ class TestBundleRun(unittest.TestCase):
         self.assertFalse(list(self.bundle.rglob("*.tmp")))
 
     def test_retrieval_snapshot_matches_before_and_after(self):
-        before = m.graph_snapshot(self.bundle)
-        m.run(self.bundle, apply=True, now=NOW)
-        self.assertEqual(m.graph_snapshot(self.bundle), before)
-        self.assertEqual(before["/concepts/a.md"]["links"], [("/concepts/b.md", "related_to")])
+        before = m.retrieval_view(self.bundle, legacy=True)
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertTrue(report["retrieval_check"]["ok"], report["retrieval_check"])
+        self.assertTrue(report["retrieval_check"]["recall_ready"])
+        self.assertEqual(m.retrieval_view(self.bundle, legacy=False)["concepts"], before["concepts"])
+        self.assertEqual(before["concepts"]["/concepts/a.md"]["pack"], ["/concepts/a.md", "/concepts/b.md"])
 
     def test_validator_errors_clear(self):
         validator = ROOT / "tools" / "okf-conformance" / "validate.py"
@@ -357,37 +353,225 @@ class TestBundleRun(unittest.TestCase):
 
 @unittest.skipIf(m is None, "PyYAML is required")
 class TestOldCoreWriterMatrix(unittest.TestCase):
-    """Run the migration over the b7fe2d6 writer matrix from test_legacy_migration."""
+    """The b7fe2d6 writer matrix. The oracle is the writer's typed input.
 
-    def test_matrix_keeps_the_old_reader_view(self):
+    Never the migration's own reader: a reader that misreads 007 as 7 would
+    agree with itself. Every rewritten record must restore to exactly the
+    mapping the old writer was given; anything else must be held unchanged.
+    """
+
+    def test_matrix_restores_the_writer_input_or_holds(self):
         import test_legacy_migration as legacy
         seen = held = 0
+        wrong = []
         for role in legacy.ROLES:
-            for i, value in enumerate(legacy.VALUES):
+            for value in legacy.VALUES:
                 for broken in (False, True):
-                    source, _ = legacy.fixture(role, value, broken)
+                    source, expected = legacy.fixture(role, value, broken)
                     text = source.decode()
-                    rel = "/x/index.md" if role in {"index-title", "description"} else "/x/record.md"
-                    if rel.endswith("index.md"):
-                        rel = "/index.md"  # the b7fe2d6 root index
+                    rel = "/index.md" if role in {"index-title", "description"} else "/x/record.md"
                     seen += 1
                     try:
-                        block, body = m.split_frontmatter(text)
-                        old, _ = m.legacy_read(block)
                         new, _ = m.migrate_text(rel, text, ctx())
                     except m.Held:
-                        # Only values the old writer split across lines, or
-                        # that YAML read as a structure, may be held.
-                        self.assertTrue(any(c in value for c in "\n\r\x85\u2028") or value in {"{k: v}", "? x"},
-                                        (role, value))
                         held += 1
                         continue
                     nblock, nbody = m.split_frontmatter(new)
+                    _, body = m.split_frontmatter(text)
                     self.assertEqual(nbody.lstrip("\n"), body.lstrip("\n"), (role, value))
-                    want = {k: v for k, v in old.items() if v is not None}
-                    self.assertEqual(restore(m.strict_read(nblock)), want, (role, value, broken))
+                    got = restore(m.strict_read(nblock) or {})
+                    if json.dumps(got, sort_keys=True) != json.dumps(expected, sort_keys=True):
+                        wrong.append((role, value, broken, got, expected))
+        self.assertEqual(wrong, [], f"{len(wrong)} of {seen} rewritten records changed a value")
         self.assertEqual(seen, len(legacy.ROLES) * len(legacy.VALUES) * 2)
-        self.assertLess(held / seen, 0.12, f"{held} of {seen} held")
+        print(f"\nmatrix: {seen} records, {held} held", file=sys.stderr)
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCodexFindings(unittest.TestCase):
+    """Regression tests for the review of SBC#22 at a499ed1 (planning-board #363)."""
+
+    def migrate(self, text, rel="/concepts/a.md", **kw):
+        new, rec = m.migrate_text(rel, text, ctx(**kw))
+        return new, rec, m.strict_read(m.split_frontmatter(new)[0]) if new.startswith("---") else None
+
+    # 1. value preservation
+    def test_old_cli_007_and_null_stay_strings(self):
+        for title in ("007", "null"):
+            text = (f"---\ntype: Concept\ntitle: {title}\nstatus: draft\n"
+                    "timestamp: 2026-01-01T00:00:00Z\nauthor: x/y\n---\n\n# T\n")
+            _, _, meta = self.migrate(text)
+            self.assertEqual(meta["title"], title)
+
+    def test_multiline_author_or_tags_is_held_by_default(self):
+        text = ("---\ntype: AgentIdentity\ntitle: Fixture\nstatus: active\ntimestamp: 2026-12-06T12:00:00Z\n"
+                "author: a\ntags:\n  - off\n---\n\n# Synthetic body\n")
+        with self.assertRaises(m.Held):
+            self.migrate(text)
+
+    def test_explicit_null_is_kept(self):
+        text = '---\ntype: Article\ntitle: T\ndescription:\nowner: null\n---\n'
+        new, _, meta = self.migrate(text)
+        self.assertEqual(meta[m.LEGACY_KEY]["null_keys"], ["description", "owner"])
+        self.assertEqual(restore(meta), {"type": "Article", "title": "T", "description": None, "owner": None})
+
+    def test_duplicate_yaml_key_is_held(self):
+        for text in ("---\ntype: Article\ntitle: A\ntitle: B\n---\n",
+                     "---\ntype: Article\ntitle: A\nlinks:\n  - target: /a.md\n    rel: x\n    rel: y\n---\n"):
+            with self.assertRaises(m.Held):
+                self.migrate(text)
+
+    def test_existing_legacy_key_is_never_overwritten(self):
+        text = ('---\ntype: Article\ntitle: T\nverified: true\ngenerated: true\n'
+                'x-sbc-legacy:\n  verified: "kept"\n---\n')
+        with self.assertRaises(m.Held):
+            self.migrate(text)
+        same = '---\ntype: Article\ntitle: T\nverified: false\nx-sbc-legacy:\n  verified: false\n  note: n\n---\n'
+        _, _, meta = self.migrate(same)
+        self.assertEqual(meta[m.LEGACY_KEY], {"verified": False, "note": "n"})
+
+    def test_index_and_log_metadata_is_kept(self):
+        text = '---\ntype: Index\ntitle: c\nauthor: x/y\ntimestamp: "2026-01-01T00:00:00Z"\n---\n\n# c\n'
+        new, _, _ = self.migrate(text, rel="/c/index.md")
+        line = new.strip().splitlines()[-1]
+        self.assertTrue(line.startswith("<!-- x-sbc-legacy: "))
+        self.assertEqual(json.loads(line[len("<!-- x-sbc-legacy: "):-4]),
+                         {"type": "Index", "author": "x/y", "timestamp": "2026-01-01T00:00:00Z"})
+        log = "---\ntype: Log\ntitle: Log\nowner: me\n---\n# Log\n\n- 2026-01-01: a\n"
+        with self.assertRaises(m.Held):  # unknown keys are still held
+            self.migrate(log, rel="/log.md")
+        log = '---\ntype: Log\ntitle: Log\ntimestamp: "2026-01-01T00:00:00Z"\n---\n# Log\n\n- 2026-01-01: a\n'
+        new, _, _ = self.migrate(log, rel="/log.md")
+        self.assertIn('"timestamp": "2026-01-01T00:00:00Z"', new)
+
+    def test_brain_writer_restores_strings(self):
+        text = ('---\ntype: Article\ntitle: 007\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: x/y\n'
+                "tags:\n  - 1.50\n  - no\nverified: true\n---\n")
+        _, _, default = self.migrate(text)
+        self.assertEqual(default["title"], 7)  # authored YAML is authoritative by default
+        _, _, meta = self.migrate(text, writer="brain")
+        self.assertEqual((meta["title"], meta["tags"]), ("007", ["1.50", "no"]))
+        self.assertEqual(meta[m.LEGACY_KEY]["verified"], True)
+
+    # 3. trust typing
+    def test_quoted_true_is_not_a_verification(self):
+        _, _, meta = self.migrate('---\ntype: Article\ntitle: T\nverified: "true"\n---\n')
+        self.assertNotIn("verified", meta)
+        self.assertEqual(meta[m.LEGACY_KEY]["verified"], "true")
+
+    def test_verified_with_invalid_timestamp_is_held(self):
+        text = '---\ntype: Article\ntitle: T\ntimestamp: "2026-02-30T00:00:00Z"\nauthor: x/y\nverified: true\n---\n'
+        with self.assertRaises(m.Held):
+            self.migrate(text)
+        text = text.replace("verified: true\n", "")
+        _, _, meta = self.migrate(text)
+        self.assertEqual(meta["timestamp"], "2026-02-30T00:00:00Z")
+        self.assertNotIn("generated", meta)
+
+    # 5. log idempotence
+    def test_log_ties_keep_order_and_rerun_is_byte_stable(self):
+        text = "# Log\n\n- 2026-01-02: b first\n- 2026-01-02: b second\n- 2026-01-01: a\n"
+        once, _ = m.migrate_text("/log.md", text, ctx())
+        twice, _ = m.migrate_text("/log.md", once, ctx())
+        self.assertEqual(once, twice)
+        self.assertLess(once.index("b first"), once.index("b second"))
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestApplySafety(unittest.TestCase):
+    """2. retrieval check with the real readers; 4. permissions, rollback, recovery."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        b = self.tmp / "knowledge"
+        (b / "concepts").mkdir(parents=True)
+        (b / "_archive").mkdir()
+        (b / "index.md").write_text("# B\n")
+        for name, target in (("a", "/concepts/b.md"), ("b", "/concepts/a.md")):
+            (b / "concepts" / f"{name}.md").write_text(
+                f'---\ntype: Concept\ntitle: {name}\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: Grok Bot: X\n'
+                f"links:\n  - target: {target}\n    rel: related_to\n---\n\n# {name}\n")
+        (b / "_archive" / "old.md").write_text(
+            '---\ntype: Concept\ntitle: old\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: Grok Bot: X\n---\n\n# old\n')
+        os.chmod(b / "concepts" / "a.md", 0o600)
+        self.bundle = b
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def snapshot(self):
+        return {p: p.read_bytes() for p in self.bundle.rglob("*") if p.is_file()}
+
+    def test_archive_is_migrated_and_recall_reader_works(self):
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertTrue(report["applied"], report)
+        self.assertIn("/_archive/old.md", [c["path"] for c in report["changes"]])
+        self.assertTrue(report["retrieval_check"]["recall_ready"])
+        import sbc_common
+        self.assertEqual(len(list(sbc_common.iter_concepts(self.bundle))), 3)
+
+    def test_permissions_are_kept(self):
+        m.run(self.bundle, apply=True, now=NOW)
+        self.assertEqual((self.bundle / "concepts" / "a.md").stat().st_mode & 0o777, 0o600)
+
+    def test_fault_mid_write_rolls_back_everything(self):
+        before = self.snapshot()
+        calls = []
+
+        def boom(path):
+            calls.append(path)
+            if len(calls) == 2:
+                raise OSError("injected")
+        report = m.run(self.bundle, apply=True, now=NOW, fault=boom)
+        self.assertIn("injected", report["error"])
+        self.assertEqual(report["rollback"]["refused"], [])
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse((self.bundle / m.JOURNAL).exists())
+        self.assertEqual((self.bundle / "concepts" / "a.md").stat().st_mode & 0o777, 0o600)
+
+    def test_lost_neighbor_fails_the_check_and_rolls_back(self):
+        before = self.snapshot()
+        original = m.migrate_text
+
+        def lossy(rel, text, c):
+            new, rec = original(rel, text, c)
+            return new.replace("rel: related_to\n", "rel: related_to\n").replace("/concepts/b.md", "/concepts/zz.md"), rec
+        m.migrate_text = lossy
+        try:
+            report = m.run(self.bundle, apply=True, now=NOW)
+        finally:
+            m.migrate_text = original
+        self.assertFalse(report["retrieval_check"]["ok"])
+        self.assertIn("/concepts/a.md", report["retrieval_check"]["changed"])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_interrupted_run_recovers_from_journal(self):
+        before = self.snapshot()
+
+        def die(path):
+            raise KeyboardInterrupt  # not caught: simulates a killed process
+        with self.assertRaises(KeyboardInterrupt):
+            m.run(self.bundle, apply=True, now=NOW, fault=die)
+        self.assertTrue((self.bundle / m.JOURNAL).exists())
+        out = subprocess.run([sys.executable, str(SCRIPT), "apply", "--bundle", str(self.bundle)],
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 4, out.stdout)  # refuses to run over a journal
+        result = m.recover(self.bundle)
+        self.assertEqual(len(result["restored"]), 1)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(m.recover(self.bundle)["journal"], False)
+
+    def test_recover_never_clobbers_a_later_edit(self):
+        def die(path):
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            m.run(self.bundle, apply=True, now=NOW, fault=die)
+        manifest = json.loads((self.bundle / m.JOURNAL / "manifest.json").read_text())
+        touched = self.bundle / manifest["files"][0]["path"].lstrip("/")
+        touched.write_text("edited by a person\n")
+        result = m.recover(self.bundle)
+        self.assertEqual(len(result["refused"]), 1)
+        self.assertEqual(touched.read_text(), "edited by a person\n")
 
 
 if __name__ == "__main__":

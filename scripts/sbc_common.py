@@ -9,7 +9,7 @@ import re
 import secrets
 import sys
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 try:
@@ -581,16 +581,35 @@ def carry_trust(dest: Path, meta: dict, body: str, author: str) -> dict:
         == {k: v for k, v in meta.items() if k not in _MEANING_SKIP}
     )
     old_gen = previous.get("generated") if isinstance(previous.get("generated"), dict) else None
+    events = previous.get("verified") if isinstance(previous.get("verified"), list) else []
     if same and old_gen and old_gen.get("at"):
         meta["generated"] = old_gen
     else:
-        meta["generated"] = {"by": author, "at": now_iso()}
+        meta["generated"] = {"by": author, "at": _after_events(now_iso(), events)}
     for key, value in previous.items():
         if key == "verified" and isinstance(value, list):
             meta["verified"] = value
         elif str(key).startswith("x-") and key not in meta:
             meta[key] = value
     return meta
+
+
+def _after_events(at: str, events: list) -> str:
+    """A content change must make every earlier review stale (#365 review).
+
+    Times have one-second resolution. A review and an edit inside the same
+    second would otherwise share a timestamp, and an event "at or after"
+    generated.at keeps counting. Move generated.at past the newest event.
+    """
+    moment = _parse_moment(at)
+    latest = None
+    for event in events:
+        when = _parse_moment(event.get("at")) if isinstance(event, dict) else None
+        if when is not None and (latest is None or when > latest):
+            latest = when
+    if moment is None or latest is None or latest < moment:
+        return at
+    return (latest + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 TIERS = ("human-reviewed", "machine-confirmed", "unverified")
