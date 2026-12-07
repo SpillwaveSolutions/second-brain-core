@@ -1028,10 +1028,13 @@ def compare_views(before: dict, after: dict, held: set, repaired: dict) -> dict:
     """Equal outside held files, except fields the verified Core repair corrected."""
     diff, now_readable = [], []
 
+    # A held file is not touched, so whether a strict reader can open it is
+    # the same before and after. A file the legacy reader could not open has
+    # no "before" to compare. Both are left out of every pack.
+    skip = held | set(before["errors"])
+
     def visible(view):
-        # A held file is not touched. Whether a strict reader can open it is
-        # the same before and after, so it is left out of every pack.
-        return {**view, "pack": [p for p in view["pack"] if p not in held]}
+        return {**view, "pack": [p for p in view["pack"] if p not in skip]}
 
     for rel in sorted(before["concepts"].keys() | after["concepts"].keys()):
         if rel in held:
