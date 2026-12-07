@@ -100,11 +100,11 @@ writes a `human:` actor.
 
 ## Results on a real bundle
 
-<<<<<<< HEAD
-A copy of a 2,512-file working bundle (not published): 2,509 files changed,
-0 held, retrieval snapshot unchanged for 2,469 concepts, second run 0
-changes. OKF validator errors went from 111 E002, 41 E004 and 6 E007 to
-none. 211 W103 warnings remain for 13 unmapped display names.
+A copy of a 2,513-file working bundle (not published), counts only. Without
+`--writer brain`: 2,269 files change, 241 held (219 with tags and links
+that bytes alone cannot prove, 16 ambiguous title spellings, 6 duplicate
+`rel` keys). With `--writer brain`: 2,474 change and 36 are held. The held
+files stay byte for byte and are listed for tickets.
 
 ## Retire or move a concept (#366)
 
@@ -120,10 +120,3 @@ python3 scripts/sbc_common.py move --path /concepts/old.md --to /archive/old.md
 replacement and a `log.md` entry. `move` writes the concept at the new path
 and leaves a short deprecated tombstone at the old one. Packs follow
 `superseded_by` first, and recall skips deprecated concepts.
-=======
-A copy of a 2,513-file working bundle (not published), counts only. Without
-`--writer brain`: 2,269 files change, 241 held (219 with tags and links
-that bytes alone cannot prove, 16 ambiguous title spellings, 6 duplicate
-`rel` keys). With `--writer brain`: 2,474 change and 36 are held. The held
-files stay byte for byte and are listed for tickets.
->>>>>>> okf-v03/369-edge-mirror
