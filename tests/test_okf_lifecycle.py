@@ -102,10 +102,9 @@ class TestMigration(unittest.TestCase):
                 ["type: Concept", "title: New", "status: active", "links:", "  - target: /concepts/old.md",
                  "    rel: supersedes"], "# New\n"))
             (b / "concepts" / "gone.md").write_text(concept(["type: Concept", "title: Gone", "status: rejected"]))
-            before = m.graph_snapshot(b)
             report = m.run(b, apply=True, now=NOW)
             self.assertEqual(report["held"], 0, report["holds"])
-            self.assertEqual(m.graph_snapshot(b), before)
+            self.assertTrue(report["retrieval_check"]["ok"], report["retrieval_check"])
             old, body = sbc.parse_frontmatter((b / "concepts" / "old.md").read_text())
             self.assertEqual((old["status"], old["superseded_by"]), ("deprecated", "/concepts/new.md"))
             self.assertNotIn("truth_state", old)

@@ -27,13 +27,18 @@ before it is written:
 
 A file that fails either check is held, unchanged, and listed in the report
 so a checker can open a ticket. The migration never invents a ``human:``
-verification. A legacy ``verified: true`` is carried forward as a current
-event by ``okf-migrate/0.3``, which readers report as machine-confirmed.
+verification. A legacy boolean ``verified: true`` is carried forward as a
+current event by ``okf-migrate/0.3``, which readers report as
+machine-confirmed.
 
-The old readers define what a legacy value means. They tried YAML first and
-fell back to a line parser when YAML failed (``Grok Bot: X`` authors). The
-migration reads each legacy file the same way, so retrieval sees the same
-values before and after.
+What a writer was given decides a value, not what a reader made of it. Old
+Core CLI records go through Core's verified repair (``core_gate``);
+``--writer brain`` asserts the brain.py writer (``brain_strings``); other
+authored YAML is authoritative, with the old line parser as the fallback.
+
+``apply`` writes all files or none: originals go to a journal first, and an
+error or a difference in what the real Core readers return rolls every file
+back. ``recover`` finishes the job after a killed run. See docs/MIGRATION.md.
 
 Usage::
 
@@ -45,8 +50,10 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import hashlib
 import json
 import os
+import shutil
 import re
 import sys
 from collections import Counter
@@ -60,11 +67,14 @@ except ImportError:  # pragma: no cover - reported by main()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from okf_v03 import dump_frontmatter  # noqa: E402
 from okf_edges import EdgeConflict, edge_target, mirror_body, same_edges, transition_links  # noqa: E402
-from okf_lifecycle import RECORD_KEY, REVIEW_KEY, map_status  # noqa: E402
+from okf_lifecycle import RECORD_KEY, REVIEW_KEY, is_current, map_status  # noqa: E402
+
+import sbc_common as sbc  # noqa: E402
 
 MIGRATION_ACTOR = "okf-migrate/0.3"
 LEGACY_KEY = "x-sbc-legacy"
 STEPS = ("yaml", "index", "log", "trust", "edges", "lifecycle")
+JOURNAL = ".okf-migrate-journal"
 ACTOR_RE = re.compile(r"^([^\s/:]+/\S+|[A-Za-z][A-Za-z0-9+.-]*:\S+)$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _OPEN = re.compile(r"^---[ \t]*\r?\n")
@@ -189,6 +199,24 @@ def line_read(block: str) -> dict:
     return meta
 
 
+def _duplicate_keys(block: str) -> None:
+    """YAML keeps the last of two equal keys. That silently drops a value."""
+    root = yaml.compose(block, Loader=yaml.SafeLoader)
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, yaml.MappingNode):
+            seen = set()
+            for key, value in node.value:
+                if isinstance(key, yaml.ScalarNode):
+                    if key.value in seen:
+                        raise Held(f"duplicate key {key.value} at line {key.start_mark.line + 1}")
+                    seen.add(key.value)
+                pending.append(value)
+        elif isinstance(node, yaml.SequenceNode):
+            pending.extend(node.value)
+
+
 def legacy_read(block: str) -> tuple[dict, str]:
     """Read a block the way the legacy tools did: YAML first, then lines."""
     try:
@@ -197,6 +225,8 @@ def legacy_read(block: str) -> tuple[dict, str]:
     except yaml.YAMLError:
         meta = line_read(block)
         method = "lines"
+    else:
+        _duplicate_keys(block)
     if meta is None:
         meta = {}
     if not isinstance(meta, dict):
@@ -236,53 +266,89 @@ def _stamp(value) -> str:
     return str(value)
 
 
+def _valid_moment(value) -> bool:
+    """An ISO 8601 date or UTC date-time that readers can order."""
+    if isinstance(value, (_dt.date, _dt.datetime)):
+        return True
+    text = str(value or "").strip()
+    try:
+        if DATE_RE.match(text):
+            _dt.date.fromisoformat(text)
+        else:
+            _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return bool(text)
+
+
 def step_trust(meta: dict, legacy: dict, ctx: dict) -> list[str]:
-    """#365: legacy provenance to OKF v0.3 trust shapes. Lossless by design."""
+    """#365: legacy provenance to OKF v0.3 trust shapes. Lossless by design.
+
+    Only a real boolean ``verified: true`` becomes an event. A quoted
+    ``"true"`` is a string the old readers never treated as a flag. An event
+    needs a valid time, so ``verified: true`` beside an invalid timestamp is
+    held rather than silently becoming unverified.
+    """
     notes = []
     author = meta.get("author")
     stamp = meta.get("timestamp")
     generated = meta.get("generated")
     verified = meta.get("verified")
-
+    stamp_ok = stamp not in (None, "") and _valid_moment(stamp)
+    if verified is True and stamp not in (None, "") and not stamp_ok and not isinstance(generated, dict):
+        raise Held("verified: true but the timestamp is not a valid date, so the event cannot be dated")
     if not isinstance(generated, dict) and author not in (None, "") and stamp not in (None, ""):
-        by = ctx["actor_map"].get(author, author) if isinstance(author, str) else author
-        new_generated = {"by": by, "at": _stamp(stamp)}
-        if generated is not None:
-            legacy["generated"] = generated
-        del meta["author"]
-        del meta["timestamp"]
-        if by != author:
-            legacy["author"] = author
-            notes.append("author mapped to registry actor")
-        elif not (isinstance(by, str) and ACTOR_RE.match(by)):
-            notes.append("author kept verbatim: no registry actor for it")
-            ctx["unmapped"][str(author)] += 1
-        if _stamp(stamp) != stamp:
-            legacy["timestamp"] = stamp
-        meta["generated"] = new_generated
-        notes.append("timestamp and author moved to generated")
+        if not stamp_ok:
+            notes.append("timestamp is not a valid date: author and timestamp left in place")
+        else:
+            by = ctx["actor_map"].get(author, author) if isinstance(author, str) else author
+            new_generated = {"by": by, "at": _stamp(stamp)}
+            if generated is not None:
+                _save(legacy, "generated", generated)
+            del meta["author"]
+            del meta["timestamp"]
+            if by != author:
+                _save(legacy, "author", author)
+                notes.append("author mapped to registry actor")
+            elif not (isinstance(by, str) and ACTOR_RE.match(by)):
+                notes.append("author kept verbatim: no registry actor for it")
+                ctx["unmapped"][str(author)] += 1
+            if _stamp(stamp) != stamp:
+                _save(legacy, "timestamp", stamp)
+            meta["generated"] = new_generated
+            notes.append("timestamp and author moved to generated")
     elif isinstance(generated, bool):
-        legacy["generated"] = generated
+        _save(legacy, "generated", generated)
         del meta["generated"]
         notes.append("boolean generated kept under x-sbc-legacy (no author or timestamp to build an event)")
 
-    if isinstance(verified, bool) or verified in ("true", "false"):
-        flag = verified is True or verified == "true"
-        legacy["verified"] = verified
+    if isinstance(verified, bool):
+        _save(legacy, "verified", verified)
         del meta["verified"]
-        if flag:
+        if verified:
             gen = meta.get("generated")
             at = gen.get("at") if isinstance(gen, dict) and gen.get("at") else None
+            if at is not None and not _valid_moment(at):
+                raise Held("verified: true but generated.at is not a valid date")
             at = at or (_stamp(meta["timestamp"]) if meta.get("timestamp") else ctx["now"])
             meta["verified"] = [{"by": MIGRATION_ACTOR, "at": at}]
             notes.append("verified: true carried forward as a current machine event")
         else:
             notes.append("verified: false dropped (no event)")
+    elif isinstance(verified, str):
+        _save(legacy, "verified", verified)
+        del meta["verified"]
+        notes.append("verified is a string, not a flag: kept under x-sbc-legacy with no event")
     elif isinstance(verified, dict):
-        legacy["verified"] = verified
+        _save(legacy, "verified", verified)
         meta["verified"] = [verified]
         notes.append("single verified event wrapped in a list")
     return notes
+
+
+def _legacy_current(meta: dict) -> bool:
+    """The old recall filter: every status but superseded and rejected."""
+    return meta.get("status") not in {"superseded", "rejected"}
 
 
 def step_lifecycle(meta: dict, legacy: dict, rel: str, ctx: dict) -> list[str]:
@@ -309,7 +375,7 @@ def step_lifecycle(meta: dict, legacy: dict, rel: str, ctx: dict) -> list[str]:
         if new != word:
             key = REVIEW_KEY if rel.startswith("/research/") else RECORD_KEY
             if key in meta and meta[key] != keep:
-                legacy["status"] = word
+                _save(legacy, "status", word)
             else:
                 meta[key] = keep
             meta["status"] = new
@@ -320,7 +386,7 @@ def step_lifecycle(meta: dict, legacy: dict, rel: str, ctx: dict) -> list[str]:
             meta["superseded_by"] = replacement
             notes.append("superseded_by from the inbound supersedes edge")
     if meta.get("superseded_by") and meta.get("truth_state") in ("superseded", "archived"):
-        legacy["truth_state"] = meta.pop("truth_state")
+        _save(legacy, "truth_state", meta.pop("truth_state"))
         notes.append("truth_state retired in favor of superseded_by")
     return notes
 
@@ -350,7 +416,20 @@ def step_index(meta: dict, body: str) -> tuple[str, list[str]]:
         head, _, rest = body.partition("\n")
         body = f"{head}\n\n{description}\n{rest}"
         added.append(str(description))
-    return body, added
+    return body, added, _leftover(meta, body)
+
+
+def _leftover(meta: dict, body: str) -> dict:
+    """Keys the body does not already say verbatim, kept rather than dropped."""
+    out = {}
+    lines = {ln.strip() for ln in body.splitlines()}
+    for key, value in meta.items():
+        if key == "title" and isinstance(value, str) and f"# {value}" in lines:
+            continue
+        if key == "description" and isinstance(value, str) and value and value in body:
+            continue
+        out[key] = value
+    return out
 
 
 def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
@@ -391,7 +470,9 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
         title_line = f"# {meta.get('title') or 'Log'}"
     added = [title_line] if title_line not in lines else []
     by_date: dict[str, list] = {}
-    order = sorted(range(len(entries)), key=lambda n: (entries[n][1], n), reverse=True)
+    # Newest first. Python's sort is stable with reverse=True, so entries with
+    # the same date keep their order and a second run is byte-identical.
+    order = sorted(range(len(entries)), key=lambda n: entries[n][1], reverse=True)
     for n in order:
         by_date.setdefault(entries[n][0], []).append(entries[n][2])
     out = [title_line, ""]
@@ -406,7 +487,8 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
             while out and not out[-1].strip():
                 out.pop()
         out.append("")
-    return "\n".join(out).rstrip("\n") + "\n", added, dropped
+    text = "\n".join(out).rstrip("\n") + "\n"
+    return text, added, dropped, _leftover(meta, text)
 
 
 # ---------------------------------------------------------------- one file
@@ -423,6 +505,220 @@ def _nonblank(text: str) -> Counter:
     return Counter(line.rstrip() for line in text.splitlines() if line.strip())
 
 
+def _is_cli_record(block: str, text: str = "") -> bool:
+    """Bytes the old Core CLI could have written (b7fe2d6 write/init/index).
+
+    That CLI wrote ``f"{key}: {value}"`` with no quoting, starting with
+    ``type:`` (records, catalog indexes) or ``okf_version:`` (the root
+    index), and always a bare UTC clock. The type line is itself a value it
+    wrote verbatim, so it is not evidence of which writer ran. The clock may
+    sit past the first fence when a value held a ``---`` line, so the whole
+    text is searched, as Core's repair does.
+    """
+    if not block.startswith(("type: ", "okf_version: ")):
+        return False
+    return sbc._RAW_CLOCK.search(text or block) is not None
+
+
+_FLAT_VALUE = re.compile(r"[\w./+\-][\w ./:,+#\-]*")
+_LAYOUT_KEYS = ("type", "title", "status", "timestamp", "author")
+_LINK_TARGET = re.compile(r"/[\w./\-]+\.md")
+_LINK_REL = re.compile(r"[a-z][a-z_]*")
+
+
+def _plain(value: str) -> bool:
+    """One reading only: Core's flat-value rule, no `` #`` comment, no edge space."""
+    return bool(_FLAT_VALUE.fullmatch(value)) and not sbc._INLINE_HASH.search(value) and not value.endswith(" ")
+
+
+def layout_record(block: str) -> dict | None:
+    """Recognise the record layout that has no second reading.
+
+    Core's repair holds any record with lists, because a value with a
+    newline could pose as a ``tags:`` key. A record counts as this layout
+    only when every line is accounted for: the five flat keys in writer
+    order, each a single plain string; then optionally ``tags`` with one
+    plain item per line; then optionally ``links`` with ``target`` (an
+    absolute bundle path) and ``rel`` (a snake_case word) per item. A fake
+    key hidden in a value would need a line that breaks one of these rules.
+    """
+    lines = block.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    if any(ln.endswith("\r") for ln in lines):
+        return None
+    meta: dict = {}
+    i = 0
+    for key in _LAYOUT_KEYS:
+        if i >= len(lines) or not lines[i].startswith(key + ": "):
+            return None
+        value = lines[i][len(key) + 2:]
+        if not _plain(value) or value.startswith("- "):
+            return None
+        meta[key] = value
+        i += 1
+    if i < len(lines) and lines[i] == "tags:":
+        i += 1
+        tags = []
+        while i < len(lines) and lines[i].startswith("  - "):
+            item = lines[i][4:]
+            if not _plain(item) or ": " in item:
+                return None
+            tags.append(item)
+            i += 1
+        if not tags:
+            return None
+        meta["tags"] = tags
+    if i < len(lines) and lines[i] == "links:":
+        i += 1
+        links = []
+        while i < len(lines) and lines[i].startswith("  - target: "):
+            target = lines[i][12:]
+            if not _LINK_TARGET.fullmatch(target):
+                return None
+            link = {"target": target}
+            i += 1
+            if i < len(lines) and lines[i].startswith("    rel: "):
+                rel = lines[i][9:]
+                if not _LINK_REL.fullmatch(rel):
+                    return None
+                link["rel"] = rel
+                i += 1
+            links.append(link)
+        if not links:
+            return None
+        meta["links"] = links
+    return meta if i == len(lines) and len(meta) > len(_LAYOUT_KEYS) else None
+
+
+def _reads_as(value: str) -> bool:
+    try:
+        return strict_read(f"v: {value}") == {"v": value}
+    except yaml.YAMLError:
+        return False
+
+
+_BRAIN_BOOL_KEYS = {"verified", "generated"}
+_BRAIN_LIST_KEYS = {"tags", "links"}
+
+
+def brain_strings(block: str, meta: dict, method: str) -> list[str]:
+    """Undo YAML's implicit typing for records brain.py wrote (``--writer brain``).
+
+    brain.py wrote every value as a string, except booleans for
+    ``verified``/``generated`` and lists for ``tags``/``links``. It skipped
+    None, and wrote an empty list as a bare ``tags:``. A plain ``007`` it
+    wrote was the string "007"; YAML reads 7. This restores the source
+    spelling of each plain scalar YAML typed as something else. Changes
+    ``meta`` in place and returns the keys it fixed.
+    """
+    fixed = []
+    if method == "lines":
+        # The line reader keeps strings, except bare true/false.
+        for key, value in list(meta.items()):
+            if isinstance(value, bool) and key not in _BRAIN_BOOL_KEYS:
+                meta[key] = "true" if value else "false"
+                fixed.append(key)
+        return fixed
+    root = yaml.compose(block, Loader=StrictLoader)
+    if not isinstance(root, yaml.MappingNode):
+        return fixed
+
+    def source(node, keep_bool):
+        if not isinstance(node, yaml.ScalarNode) or node.style is not None:
+            return None
+        if node.tag == "tag:yaml.org,2002:str":
+            return None
+        if keep_bool and node.tag == "tag:yaml.org,2002:bool":
+            return None
+        return node.value
+
+    for key_node, node in root.value:
+        key = key_node.value
+        if key not in meta and node.tag != "tag:yaml.org,2002:null":
+            continue
+        if isinstance(node, yaml.ScalarNode) and node.tag == "tag:yaml.org,2002:null" and node.value == "":
+            if key in _BRAIN_LIST_KEYS:
+                meta[key] = []
+                fixed.append(key)
+            continue
+        if isinstance(node, yaml.SequenceNode) and key == "tags":
+            items = [source(item, False) for item in node.value]
+            if any(v is not None for v in items):
+                meta[key] = [v if v is not None else meta[key][n] for n, v in enumerate(items)]
+                fixed.append(key)
+            continue
+        if isinstance(node, yaml.SequenceNode) and key == "links":
+            for n, item in enumerate(node.value):
+                if not isinstance(item, yaml.MappingNode):
+                    continue
+                for k_node, v_node in item.value:
+                    v = source(v_node, False)
+                    if v is not None:
+                        meta[key][n][k_node.value] = v
+                        fixed.append(key)
+            continue
+        value = source(node, key in _BRAIN_BOOL_KEYS)
+        if value is not None:
+            meta[key] = value
+            fixed.append(key)
+    return sorted(set(fixed))
+
+
+def core_gate(text: str, block: str, body: str, accept_layout: bool = False) -> tuple[str, list[str], str]:
+    """Let Core's verified repair decide what an old CLI record meant.
+
+    The old CLI wrote every value with ``f"{key}: {value}"``, so ``007`` or
+    ``null`` was a string and a value with a newline could pose as another
+    key. Core's repair (#363) recovers only spellings with one reading and
+    raises on the rest, and the record is held byte for byte.
+
+    ``accept_layout`` comes from ``--writer brain``, an operator's assertion,
+    not a proof. Bytes alone cannot tell a ``tags:`` key from an author value
+    that held ``"a\ntags:\n  - off"``. working-knowledge's brain.py wrote
+    tags and links as separate fields, so the flag accepts records that match
+    ``layout_record`` exactly, and the report lists each one.
+    """
+    if not _is_cli_record(block, text):
+        return text, [], ""
+    try:
+        new, fixed = sbc.repair_frontmatter_text(text)
+        return new, fixed, "core"
+    except sbc.FrontmatterError as exc:
+        reason = str(exc).split(". Verify")[0]
+        meta = layout_record(block) if accept_layout and "closing fence" not in reason else None
+        # A second fence line in the body could mean a value held "---".
+        if meta is not None and not re.search(r"^---[ \t]*\r?$", body, re.M):
+            fixed = [k for k, v in meta.items() if isinstance(v, str) and not _reads_as(v)]
+            if not all(_reads_as(t) for t in meta.get("tags", [])):
+                fixed.append("tags")
+            new_fm = dump_frontmatter(meta)
+            if strict_read(new_fm[4:-4]) == meta:
+                return (new_fm + "\n" + body.lstrip("\r\n") if body.strip() else new_fm), fixed, "layout"
+        raise Held("legacy writer spelling is ambiguous: " + reason) from exc
+
+
+def _save(legacy: dict, key: str, value) -> None:
+    """Keep a legacy value under x-sbc-legacy. Never overwrite a different one."""
+    if key in legacy and legacy[key] != value:
+        raise Held(f"{LEGACY_KEY}.{key} already holds a different value")
+    legacy[key] = value
+
+
+def _legacy_comment(leftover: dict) -> str:
+    """Index and log metadata with no place in the body, kept as an HTML comment."""
+    data = json.dumps(leftover, sort_keys=True, ensure_ascii=False, default=str).replace("--", "-\\u002d")
+    return f"<!-- {LEGACY_KEY}: {data} -->"
+
+
+def _with_comment(body: str, leftover: dict, added: list[str]) -> str:
+    if not leftover:
+        return body
+    line = _legacy_comment(leftover)
+    added.append(line)
+    return body.rstrip("\n") + "\n\n" + line + "\n"
+
+
 def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
     """Return (new text, record). Raises Held to leave the file unchanged."""
     steps = ctx["steps"]
@@ -434,46 +730,84 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
 
     if block is None:
         if is_log and "log" in steps and re.search(r"^[-*] +\d{4}-\d{2}-\d{2}", body, re.M):
-            new_body, added, dropped = step_log({}, body)
+            new_body, added, dropped, _ = step_log({}, body)
             if new_body != body:
                 _check_body(body, new_body, added, dropped)
                 record["steps"].append("log")
                 return new_body, record
         return text, record
 
+    source = text
+    if "yaml" in steps:
+        text, repaired, how = core_gate(text, block, body, ctx.get("writer") == "brain")
+        if text != source:
+            block, body = split_frontmatter(text)
+            record["steps"].append("yaml")
+            record["repaired"] = repaired
+            if how == "layout":
+                record["notes"].append("--writer brain: tags and links read as separate fields")
+                ctx["layout_accepted"].append(rel)
+            else:
+                record["notes"].append("old CLI strings quoted by the verified Core repair")
+    elif _is_cli_record(block, text):
+        core_gate(text, block, body, ctx.get("writer") == "brain")  # hold ambiguous records even when yaml is skipped
+
     old, method = legacy_read(block)
     record["read"] = method
+    if ctx.get("writer") == "brain":
+        fixed = brain_strings(block, old, method)
+        if fixed:
+            record.setdefault("repaired", []).extend(fixed)
+            record["notes"].append("--writer brain: plain values YAML typed as non-strings restored as strings")
     strict_ok = method == "yaml"
+    if strict_ok and isinstance(old.get("type"), str) and old["type"] in sbc.OWNED_TYPES:
+        try:
+            sbc._check_core_strings(block, old)
+        except sbc.FrontmatterError as exc:
+            raise Held(str(exc)) from exc
 
     if is_index and "index" in steps:
-        new_body, added = step_index(old, body)
+        new_body, added, leftover = step_index(old, body)
+        new_body = _with_comment(new_body, leftover, added)
         _check_body(body, new_body, added, [])
         record["steps"].append("index")
-        record["dropped_keys"] = sorted(old)
+        record["dropped_keys"] = sorted(set(old) - set(leftover))
         return new_body, record
     if is_log and "log" in steps:
-        new_body, added, dropped = step_log(old, body)
+        new_body, added, dropped, leftover = step_log(old, body)
+        new_body = _with_comment(new_body, leftover, added)
         _check_body(body, new_body, added, dropped)
         record["steps"].append("log")
-        record["dropped_keys"] = sorted(old)
+        record["dropped_keys"] = sorted(set(old) - set(leftover))
         return new_body, record
 
-    meta = {k: v for k, v in old.items() if v is not None}
-    if len(meta) != len(old):
-        record["notes"].append("empty keys dropped")
-    legacy = dict(meta.get(LEGACY_KEY) or {}) if isinstance(meta.get(LEGACY_KEY), dict) else {}
-    if LEGACY_KEY in meta and not isinstance(meta[LEGACY_KEY], dict):
+    if LEGACY_KEY in old and not isinstance(old[LEGACY_KEY], dict):
         raise Held(f"{LEGACY_KEY} exists and is not a mapping")
+    meta = {k: v for k, v in old.items() if v is not None}
+    legacy = dict(old.get(LEGACY_KEY) or {})
     before_legacy = dict(legacy)
+    nulls = sorted(k for k, v in old.items() if v is None)
+    if nulls:
+        # The writer drops null values. Keep the key names so nothing is lost.
+        _save(legacy, "null_keys", nulls)
+        record["notes"].append("empty keys kept under x-sbc-legacy.null_keys")
     if "trust" in steps and not is_index and rel != "/index.md":
         record["notes"] += step_trust(meta, legacy, ctx)
-        if meta != old or legacy != before_legacy:
+        if {k: v for k, v in meta.items() if k != LEGACY_KEY} != {
+            k: v for k, v in old.items() if k != LEGACY_KEY and v is not None
+        } or {k: v for k, v in legacy.items() if k != "null_keys"} != before_legacy:
             record["steps"].append("trust")
     if "lifecycle" in steps and not is_index and rel != "/index.md":
         snapshot = (dict(meta), dict(legacy))
         record["notes"] += step_lifecycle(meta, legacy, rel, ctx)
         if (meta, legacy) != snapshot:
             record["steps"].append("lifecycle")
+            if _legacy_current(old) != is_current(meta):
+                # Intended: an archived or retired record stops being recalled.
+                record.setdefault("repaired", []).append("current")
+            if meta.get("superseded_by") and not old.get("superseded_by"):
+                # Intended: packs now lead with the replacement.
+                record.setdefault("repaired", []).append("pack")
     added_body: list[str] = []
     if "edges" in steps and isinstance(meta.get("links"), list):
         # #369: target and to both set for one release; every in-bundle edge
@@ -497,12 +831,12 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
         # reader would not read the canonical text back the same way.
         clean = {k: v for k, v in old.items() if v is not None}
         needs_yaml = strict_read(dump_frontmatter(clean)[4:-4]) != clean
-    if not record["steps"] and not (needs_yaml and "yaml" in steps) and len(meta) == len(old):
-        return text, record
-    if needs_yaml:
+    if not record["steps"] and not (needs_yaml and "yaml" in steps) and not nulls:
+        return source, record
+    if needs_yaml and "yaml" not in record["steps"]:
         record["steps"].insert(0, "yaml")
     if comments:
-        legacy.setdefault("comments", comments)
+        _save(legacy, "comments", comments)
     if legacy:
         meta[LEGACY_KEY] = legacy
 
@@ -521,8 +855,17 @@ def _check_lossless(old: dict, new: dict) -> None:
     """Every legacy (key, value) survives in place or verbatim under x-sbc-legacy."""
     kept = dict(_flatten({k: v for k, v in new.items() if k != LEGACY_KEY}))
     saved = dict(_flatten(new.get(LEGACY_KEY) or {}))
+    # Whatever x-sbc-legacy held before must still be there, unchanged.
+    for path, encoded in _flatten(old.get(LEGACY_KEY) or {}):
+        if saved.get(path) != encoded:
+            raise Held(f"{LEGACY_KEY}.{path} would change")
+    nulls = (new.get(LEGACY_KEY) or {}).get("null_keys") or []
     for key, value in old.items():
-        if key == LEGACY_KEY or value is None:
+        if key == LEGACY_KEY:
+            continue
+        if value is None:
+            if key not in nulls:
+                raise Held(f"empty key {key} would be lost")
             continue
         flat = dict(_flatten({key: value}))
         for path, encoded in flat.items():
@@ -553,14 +896,87 @@ def _check_body(before: str, after: str, added: list[str], dropped: list[str]) -
 # ---------------------------------------------------------------- bundle
 
 def bundle_files(bundle: Path):
-    for directory, dirs, files in os.walk(bundle):
-        dirs[:] = sorted(d for d in dirs if not d.startswith((".", "_")))
-        for name in sorted(files):
-            if name.endswith(".md") and not name.startswith("."):
-                yield Path(directory) / name
+    """The files the real readers see (sbc_common._bundle_markdown).
+
+    Walking a narrower set (for example skipping ``_archive``) would leave a
+    legacy record behind that the strict recall reader then fails on.
+    """
+    yield from sbc._bundle_markdown(bundle)
 
 
-def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None) -> dict:
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _mode(path: Path) -> int:
+    return path.stat().st_mode & 0o7777
+
+
+def _write_atomic(path: Path, data: bytes, mode: int) -> None:
+    """Replace one file. Keeps its permission bits; never widens them."""
+    tmp = path.with_name(f".okf-migrate-{os.getpid()}-{path.name}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _journal_open(bundle: Path, plans: list) -> Path:
+    """Save every original before the first replacement (deterministic recovery)."""
+    journal = bundle / JOURNAL
+    if journal.exists():
+        raise Held(f"{JOURNAL} exists from an interrupted run: run `okf_migrate.py recover` first")
+    (journal / "files").mkdir(parents=True)
+    entries = []
+    for n, (path, rel, old, new, mode) in enumerate(plans):
+        (journal / "files" / f"{n}.orig").write_bytes(old)
+        entries.append({"n": n, "path": rel, "mode": mode, "old": _sha(old), "new": _sha(new)})
+    manifest = journal / "manifest.json"
+    manifest.write_text(json.dumps({"files": entries}, indent=1), encoding="utf-8")
+    with open(manifest, "rb") as fh:
+        os.fsync(fh.fileno())
+    return journal
+
+
+def recover(bundle: Path) -> dict:
+    """Restore every file a journaled run touched. Safe to run twice."""
+    journal = bundle / JOURNAL
+    if not journal.exists():
+        return {"journal": False, "restored": [], "refused": []}
+    data = json.loads((journal / "manifest.json").read_text(encoding="utf-8"))
+    restored, refused = [], []
+    for entry in data["files"]:
+        path = bundle / entry["path"].lstrip("/")
+        old = (journal / "files" / f"{entry['n']}.orig").read_bytes()
+        current = path.read_bytes() if path.exists() else None
+        if current is not None and _sha(current) == entry["old"]:
+            continue
+        if current is not None and _sha(current) != entry["new"]:
+            # Someone edited the file after the migration wrote it. Never clobber that.
+            refused.append({"path": entry["path"], "reason": "changed since the migration wrote it"})
+            continue
+        _write_atomic(path, old, entry["mode"])
+        restored.append(entry["path"])
+    for tmp in bundle.rglob(".okf-migrate-*.tmp"):
+        tmp.unlink()
+    if not refused:
+        shutil.rmtree(journal)
+    return {"journal": True, "restored": restored, "refused": refused}
+
+
+def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fault=None,
+        writer: str = "") -> dict:
+    """Plan every file, then (with apply) write them all or none.
+
+    ``fault`` is a test hook: a callable run after each replacement.
+    """
     ctx = {
         "steps": set(steps),
         "actor_map": actor_map or {},
@@ -568,8 +984,10 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None) -> 
         "unmapped": Counter(),
         "unmapped_status": Counter(),
         "replaced_by": replaced_by(bundle) if "lifecycle" in set(steps) else {},
+        "writer": writer,
+        "layout_accepted": [],
     }
-    changed, held, by_step = [], [], Counter()
+    changed, held, by_step, plans = [], [], Counter(), []
     total = 0
     for path in bundle_files(bundle):
         total += 1
@@ -581,29 +999,57 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None) -> 
         except Held as exc:
             held.append({"path": rel, "reason": str(exc)})
             continue
-        except (UnicodeDecodeError, yaml.YAMLError, OSError) as exc:
+        except (UnicodeDecodeError, yaml.YAMLError, OSError, sbc.FrontmatterError) as exc:
             held.append({"path": rel, "reason": f"{type(exc).__name__}: {str(exc).splitlines()[0][:120]}"})
             continue
         if new == text:
             continue
         changed.append(record)
         by_step.update(record["steps"])
-        if apply:
-            tmp = path.with_name(f".okf-migrate-{os.getpid()}.tmp")
-            tmp.write_bytes(new.encode("utf-8"))
-            os.replace(tmp, path)
-    return {
+        plans.append((path, rel, raw, new.encode("utf-8"), _mode(path)))
+    report = {
         "bundle": str(bundle),
-        "applied": apply,
+        "applied": False,
         "files": total,
         "changed": len(changed),
         "held": len(held),
         "by_step": dict(sorted(by_step.items())),
         "unmapped_authors": dict(ctx["unmapped"].most_common()),
         "unmapped_status": dict(ctx["unmapped_status"].most_common()),
+        "layout_accepted": ctx["layout_accepted"],
         "changes": changed,
         "holds": held,
     }
+    if not apply or not plans:
+        report["applied"] = apply
+        return report
+
+    held_paths = {h["path"] for h in held}
+    repaired = {r["path"]: set(r.get("repaired") or []) for r in changed}
+    before = retrieval_view(bundle, legacy=True)
+    try:
+        journal = _journal_open(bundle, plans)
+    except Held as exc:
+        report["error"] = str(exc)
+        return report
+    try:
+        for path, _rel, _old, new, mode in plans:
+            _write_atomic(path, new, mode)
+            if fault:
+                fault(path)
+        after = retrieval_view(bundle, legacy=False)
+        check = compare_views(before, after, held_paths, repaired)
+    except Exception as exc:  # roll back on any failure, then report it
+        report["error"] = f"{type(exc).__name__}: {exc}"
+        report["rollback"] = recover(bundle)
+        return report
+    report["retrieval_check"] = check
+    if not check["ok"]:
+        report["rollback"] = recover(bundle)
+        return report
+    shutil.rmtree(journal)
+    report["applied"] = True
+    return report
 
 
 def replaced_by(bundle: Path) -> dict:
@@ -635,30 +1081,60 @@ def replaced_by(bundle: Path) -> dict:
     return {old: next(iter(news)) for old, news in found.items() if len(news) == 1}
 
 
-def graph_snapshot(bundle: Path) -> dict:
-    """What retrieval sees: each concept's type, title and link targets.
+def retrieval_view(bundle: Path, *, legacy: bool) -> dict:
+    """What the real Core readers return for every concept.
 
-    Read with the legacy reader before a migration and the strict reader
-    after it. Equal snapshots mean pack and graph walks find the same pages.
+    ``legacy=True`` reads the way the old tools did (YAML, then the
+    hand-written parser). ``legacy=False`` is the strict reader that recall
+    and pack use. The view holds each concept's type, title, whether recall
+    treats it as current, and its real one-hop pack in order.
     """
-    snap = {}
+    concepts, errors = {}, {}
     for path in bundle_files(bundle):
-        rel = "/" + path.relative_to(bundle).as_posix()
         if path.name in ("index.md", "log.md"):
             continue
+        rel = "/" + path.relative_to(bundle).as_posix()
         try:
-            block, _ = split_frontmatter(path.read_text(encoding="utf-8"))
-            if block is None:
-                continue
-            meta, _ = legacy_read(block)
-        except (Held, yaml.YAMLError, UnicodeDecodeError):
-            snap[rel] = None
+            meta, body = sbc.parse_frontmatter(path.read_text(encoding="utf-8"), lenient=legacy)
+        except (sbc.FrontmatterError, UnicodeDecodeError) as exc:
+            errors[rel] = str(exc).splitlines()[0][:120]
             continue
-        links = sorted(
-            (str(edge_target(l)), str(l.get("rel"))) for l in meta.get("links") or [] if isinstance(l, dict)
-        )
-        snap[rel] = {"type": meta.get("type"), "title": meta.get("title"), "links": links}
-    return snap
+        if not meta.get("type"):
+            continue
+        concepts[rel] = {"path": rel, "file": path, "meta": meta, "body": body}
+    view = {}
+    for rel, c in concepts.items():
+        meta = c["meta"]
+        view[rel] = {
+            "type": meta.get("type"),
+            "title": meta.get("title"),
+            "current": _legacy_current(meta) if legacy else is_current(meta),
+            "pack": sbc.pack_paths(rel, concepts, 1, 10**6),
+        }
+    return {"concepts": view, "errors": errors}
+
+
+def compare_views(before: dict, after: dict, held: set, repaired: dict) -> dict:
+    """Equal outside held files, except fields the verified Core repair corrected."""
+    diff = []
+    for rel in sorted(before["concepts"].keys() | after["concepts"].keys()):
+        if rel in held:
+            continue
+        a, b = before["concepts"].get(rel), after["concepts"].get(rel)
+        if a is None or b is None:
+            diff.append(rel)
+            continue
+        fixed = repaired.get(rel, set())
+        if any(a[k] != b[k] for k in a if k not in fixed):
+            diff.append(rel)
+    unreadable = sorted(after["errors"])
+    return {
+        "concepts": len(after["concepts"]),
+        "changed": diff[:50],
+        "ok": not diff and not (set(unreadable) - held),
+        "recall_ready": not unreadable,
+        "strict_unreadable": unreadable[:50],
+    }
 
 
 def load_actor_map(path: str | None) -> dict:
@@ -676,43 +1152,51 @@ def load_actor_map(path: str | None) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("detect", "plan", "apply"):
+    for name in ("detect", "plan", "apply", "recover"):
         p = sub.add_parser(name)
         p.add_argument("--bundle", default=os.environ.get("SECOND_BRAIN_ROOT", "knowledge"))
+        if name == "recover":
+            continue
         p.add_argument("--steps", default=",".join(STEPS), help="comma list of " + ",".join(STEPS))
         p.add_argument("--actor-map", help="JSON object mapping legacy author names to actor ids")
         p.add_argument("--now", help="timestamp for carried-forward events (default: now, UTC)")
         p.add_argument("--summary", action="store_true", help="omit per-file lists from the report")
+        p.add_argument("--writer", choices=["brain"], default="",
+                       help="assert which tool wrote the legacy records (see core_gate, brain_strings)")
     args = ap.parse_args(argv)
     if yaml is None:
         print(json.dumps({"error": "PyYAML is required: pip install pyyaml"}))
-        return 2
-    steps = [s for s in args.steps.split(",") if s]
-    unknown = set(steps) - set(STEPS)
-    if unknown:
-        print(json.dumps({"error": f"unknown steps {sorted(unknown)}"}))
         return 2
     bundle = Path(args.bundle)
     if not bundle.is_dir():
         print(json.dumps({"error": f"bundle not found: {bundle}"}))
         return 2
+    if args.cmd == "recover":
+        result = recover(bundle)
+        print(json.dumps(result, indent=2))
+        return 0 if not result["refused"] else 1
+    steps = [s for s in args.steps.split(",") if s]
+    unknown = set(steps) - set(STEPS)
+    if unknown:
+        print(json.dumps({"error": f"unknown steps {sorted(unknown)}"}))
+        return 2
+    if (bundle / JOURNAL).exists():
+        print(json.dumps({"error": f"{JOURNAL} exists from an interrupted run: run recover first"}))
+        return 4
     actor_map = load_actor_map(args.actor_map)
-    before = graph_snapshot(bundle) if args.cmd == "apply" else None
-    report = run(bundle, apply=args.cmd == "apply", steps=steps, actor_map=actor_map, now=args.now)
-    if args.cmd == "apply":
-        after = graph_snapshot(bundle)
-        diff = sorted(k for k in before.keys() | after.keys() if before.get(k) != after.get(k))
-        report["retrieval_check"] = {"concepts": len(after), "changed": diff[:50], "ok": not diff}
+    report = run(bundle, apply=args.cmd == "apply", steps=steps, actor_map=actor_map, now=args.now,
+                 writer=args.writer)
     if args.cmd == "detect":
         print(json.dumps({"needs_migration": report["changed"] > 0, "files": report["changed"],
                           "held": report["held"], "by_step": report["by_step"]}))
         return 10 if report["changed"] or report["held"] else 0
     if args.summary:
-        report = {k: v for k, v in report.items() if k not in ("changes", "holds")} | {
+        report = {k: v for k, v in report.items() if k not in ("changes", "holds", "layout_accepted")} | {
+            "layout_accepted": len(report["layout_accepted"]),
             "hold_reasons": dict(Counter(re.sub(r"\d+", "N", h["reason"])[:80] for h in report["holds"]).most_common(10))
         }
     print(json.dumps(report, indent=2, default=str))
-    if args.cmd == "apply" and not report["retrieval_check"]["ok"]:
+    if report.get("error") or report.get("rollback"):
         return 3
     return 0 if not report["held"] else 1
 
