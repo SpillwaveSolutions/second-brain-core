@@ -33,5 +33,6 @@ jobs:
           python3 tests/test_okf_edges.py
           python3 tests/test_okf_lifecycle.py
           python3 tests/test_okf_rank.py
+          python3 tests/test_migrate_offer.py
       - name: Validate sample-knowledge
         run: python3 scripts/sbc_common.py validate --bundle sample-knowledge

@@ -27,6 +27,7 @@ Point the plugin at a shared knowledge root (default `knowledge/`). All sibling 
 | `/sbc-retrieve` | Spawn a retrieval child for Q&A so pack stays off the parent |
 | `/sbc-validate` | Validate frontmatter, types, and links |
 | `/sbc-session` | Open or close an isolated write session (worktree + PR) |
+| `/sbc-migrate` | Migrate a legacy bundle to OKF v0.3, then run the background checker |
 | `/sbc-doctor` | Health check of the bundle this plugin owns |
 
 Core requires PyYAML in the Python environment that reads and validates

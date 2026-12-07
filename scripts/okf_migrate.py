@@ -974,10 +974,12 @@ def recover(bundle: Path) -> dict:
 
 
 def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fault=None,
-        writer: str = "") -> dict:
+        writer: str = "", first: bool = False) -> dict:
     """Plan every file, then (with apply) write them all or none.
 
     ``fault`` is a test hook: a callable run after each replacement.
+    ``first`` stops the plan at the first file that would change or be held,
+    so a session-start check stays fast on a large bundle. It never applies.
     """
     ctx = {
         "steps": set(steps),
@@ -1000,15 +1002,21 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
             new, record = migrate_text(rel, text, ctx)
         except Held as exc:
             held.append({"path": rel, "reason": str(exc)})
+            if first:
+                break
             continue
         except (UnicodeDecodeError, yaml.YAMLError, OSError, sbc.FrontmatterError) as exc:
             held.append({"path": rel, "reason": f"{type(exc).__name__}: {str(exc).splitlines()[0][:120]}"})
+            if first:
+                break
             continue
         if new == text:
             continue
         changed.append(record)
         by_step.update(record["steps"])
         plans.append((path, rel, raw, new.encode("utf-8"), _mode(path)))
+        if first:
+            break
     report = {
         "bundle": str(bundle),
         "applied": False,
@@ -1018,12 +1026,15 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         "by_step": dict(sorted(by_step.items())),
         "unmapped_authors": dict(ctx["unmapped"].most_common()),
         "unmapped_status": dict(ctx["unmapped_status"].most_common()),
+        "writer": writer or "default",
         "layout_accepted": ctx["layout_accepted"],
         "changes": changed,
         "holds": held,
     }
-    if not apply or not plans:
-        report["applied"] = apply
+    if first:
+        report["quick"] = True
+    if not apply or not plans or first:
+        report["applied"] = False
         return report
 
     held_paths = {h["path"] for h in held}
@@ -1179,6 +1190,9 @@ def main(argv=None) -> int:
         p.add_argument("--summary", action="store_true", help="omit per-file lists from the report")
         p.add_argument("--writer", choices=["brain"], default="",
                        help="assert which tool wrote the legacy records (see core_gate, brain_strings)")
+        if name == "detect":
+            p.add_argument("--quick", action="store_true",
+                           help="stop at the first file that needs the migration (for session-start hooks)")
     args = ap.parse_args(argv)
     if yaml is None:
         print(json.dumps({"error": "PyYAML is required: pip install pyyaml"}))
@@ -1201,10 +1215,11 @@ def main(argv=None) -> int:
         return 4
     actor_map = load_actor_map(args.actor_map)
     report = run(bundle, apply=args.cmd == "apply", steps=steps, actor_map=actor_map, now=args.now,
-                 writer=args.writer)
+                 writer=args.writer, first=args.cmd == "detect" and args.quick)
     if args.cmd == "detect":
         print(json.dumps({"needs_migration": report["changed"] > 0, "files": report["changed"],
-                          "held": report["held"], "by_step": report["by_step"]}))
+                          "held": report["held"], "by_step": report["by_step"],
+                          "quick": bool(report.get("quick"))}))
         return 10 if report["changed"] or report["held"] else 0
     if args.summary:
         report = {k: v for k, v in report.items() if k not in ("changes", "holds", "layout_accepted")} | {

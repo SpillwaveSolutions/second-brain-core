@@ -1,6 +1,6 @@
 # Context pack: Northstar Concept
 
-Hops: 2 | Nodes: 4 | Tokens: 161/32000 | Generated: 2026-12-07T17:50:25Z
+Hops: 2 | Nodes: 4 | Tokens: 161/32000 | Generated: 2026-12-07T21:36:31Z
 
 ## Northstar Concept (`Concept`)
 Path: `/concepts/northstar-concept.md` | Trust: unverified
