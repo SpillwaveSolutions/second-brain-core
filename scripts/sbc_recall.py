@@ -8,6 +8,7 @@ from pathlib import Path
 
 from sbc_common import (FrontmatterError, TINY_HOPS, TINY_MAX_NODES, estimate_tokens, frontmatter_hint, iter_concepts, pack_paths,
                         render_pack_summary, render_with_count, resolve_pack_budget, trust_tier)
+from okf_lifecycle import is_current
 
 
 def recall(bundle, subject, unit):
@@ -15,7 +16,7 @@ def recall(bundle, subject, unit):
     concepts = {c["path"]: c for c in iter_concepts(bundle)}
     matches = {}
     for path, concept in sorted(concepts.items()):
-        if concept["meta"].get("status") in {"superseded", "rejected"}:
+        if not is_current(concept["meta"]):  # deprecated or unknown words (OKF 5.4, #366)
             continue
         file = concept["file"]
         if not file.resolve().is_relative_to(bundle):

@@ -19,7 +19,8 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from okf_v03 import dump_frontmatter as _okf_dump_frontmatter, quote as _okf_quote  # noqa: E402
-from okf_edges import body_link_targets, edge_target, mirror_body, strip_mirror, transition_links  # noqa: E402
+from okf_edges import body_link_targets, edge_target, encode_target, mirror_body, strip_mirror, transition_links  # noqa: E402
+from okf_lifecycle import RECORD_KEY, STATUS_MAP, superseded_by, write_status  # noqa: E402
 
 
 OWNED_TYPES = {
@@ -550,7 +551,8 @@ def emit_write_event(bundle: Path, *, author: str, typ: str, dest: Path, host: s
         {
             "type": "WriteEvent",
             "title": f"write {typ} {dest.name}",
-            "status": "recorded",
+            "status": "stable",
+            RECORD_KEY: "recorded",
             "tags": ["write-event", typ.lower()],
             "generated": {"by": author, "at": now_iso()},
             "links": [{"target": rel, "rel": "documents"}],
@@ -584,7 +586,7 @@ def carry_trust(dest: Path, meta: dict, body: str, author: str) -> dict:
         old_body is not None
         and old_body.strip() == body.strip()
         and {k: v for k, v in previous.items() if k not in _MEANING_SKIP and not str(k).startswith("x-")}
-        == {k: v for k, v in meta.items() if k not in _MEANING_SKIP}
+        == {k: v for k, v in meta.items() if k not in _MEANING_SKIP and not str(k).startswith("x-")}
     )
     old_gen = previous.get("generated") if isinstance(previous.get("generated"), dict) else None
     if same and old_gen and old_gen.get("at"):
@@ -657,6 +659,77 @@ def cmd_verify(args) -> int:
     return 0
 
 
+def _bundle_target(raw: str) -> str:
+    return "/" + raw.strip().lstrip("/")
+
+
+def retire_concept(bundle: Path, rel: str, *, replacement: str | None, reason: str, author: str) -> dict:
+    """Keep the file, mark it deprecated, point at the replacement (OKF 5.4, #366).
+
+    The definition, links and verified history stay. A legacy
+    ``truth_state: superseded`` is dropped once ``superseded_by`` says the same.
+    """
+    dest = bundle / rel.lstrip("/")
+    meta, body = parse_frontmatter(dest.read_text(encoding="utf-8"))
+    old = meta.get("status")
+    if isinstance(old, str) and old not in ("stable", "deprecated", "draft") and RECORD_KEY not in meta:
+        meta[RECORD_KEY] = old
+    meta["status"] = "deprecated"
+    if replacement:
+        meta["superseded_by"] = replacement
+        if meta.get("truth_state") in ("superseded", "archived"):
+            meta.pop("truth_state")
+        if replacement not in body_link_targets(body, rel):
+            label = Path(replacement).stem
+            body = body.rstrip("\n") + f"\n\nSuperseded by [{label}]({encode_target(replacement)})."
+            if reason:
+                body += f" {reason.strip()}"
+            body += "\n"
+    elif reason:
+        body = body.rstrip("\n") + f"\n\nRetired: {reason.strip()}\n"
+    meta = carry_trust(dest, meta, body, author)
+    write_concept(dest, meta, body)
+    append_log(bundle, f"retired {rel}" + (f" superseded_by {replacement}" if replacement else ""))
+    return {"path": rel, "superseded_by": replacement}
+
+
+def cmd_retire(args) -> int:
+    author = resolve_author(getattr(args, "author", "") or None)
+    bundle = resolve_bundle(args.bundle)
+    rel = _bundle_target(args.path)
+    replacement = _bundle_target(args.superseded_by) if args.superseded_by else None
+    if replacement and not (bundle / replacement.lstrip("/")).is_file():
+        print(json.dumps({"ok": False, "error": f"replacement not found: {replacement}"}))
+        return 1
+    out = retire_concept(bundle, rel, replacement=replacement, reason=args.reason, author=author)
+    print(json.dumps({"ok": True, **out}))
+    return 0
+
+
+def cmd_move(args) -> int:
+    """Move or rename: the concept goes to the new path, a tombstone stays (OKF 5.4)."""
+    author = resolve_author(getattr(args, "author", "") or None)
+    bundle = resolve_bundle(args.bundle)
+    old, new = _bundle_target(args.path), _bundle_target(args.to)
+    src, dst = bundle / old.lstrip("/"), bundle / new.lstrip("/")
+    if dst.exists():
+        print(json.dumps({"ok": False, "error": f"target exists: {new}"}))
+        return 1
+    text = src.read_text(encoding="utf-8")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(text, encoding="utf-8")
+    meta, _ = parse_frontmatter(text)
+    title = str(meta.get("title") or Path(old).stem)
+    stub = {"type": meta.get("type") or "Concept", "title": title, "status": "deprecated", "superseded_by": new}
+    body = f"# {title}\n\nMoved to [{Path(new).stem}]({encode_target(new)}).\n"
+    stub = carry_trust(src, stub, body, author)
+    stub.pop("verified", None)  # the reviews belong to the moved concept
+    write_concept(src, stub, body)
+    append_log(bundle, f"moved {old} to {new}")
+    print(json.dumps({"ok": True, "from": old, "to": new}))
+    return 0
+
+
 def cmd_init(args) -> int:
     bundle = resolve_bundle(args.bundle)
     catalogs = args.catalogs.split(",") if args.catalogs else []
@@ -695,11 +768,18 @@ def cmd_write(args) -> int:
     folder = args.folder or OWNED_TYPES.get(typ, "concepts")
     dest = bundle / folder / f"{slug}.md"
     host = os.environ.get("SECOND_BRAIN_HOST", "")
+    # OKF v0.3 section 5.4 (#366): status is draft, stable or deprecated; a
+    # richer write word is kept under x-sbc-record.
+    status, record = write_status(args.status)
+    if status is None:
+        raise SystemExit(f"--status must be one of {', '.join(sorted(STATUS_MAP))}, got {args.status!r}")
     meta = {
         "type": typ,
         "title": args.title,
-        "status": args.status or "active",
+        "status": status,
     }
+    if record:
+        meta[RECORD_KEY] = record
     if args.tags:
         meta["tags"] = [t.strip() for t in args.tags.split(",") if t.strip()]
     links = []
@@ -956,6 +1036,10 @@ def pack_paths(root, concepts, hops, max_nodes):
         if not c:
             return []
         out = []
+        # A retired concept points at its replacement first (OKF section 5.4, #366).
+        replacement = superseded_by(c["meta"])
+        if replacement:
+            out.append(replacement)
         for link in c["meta"].get("links") or []:
             target = edge_target(link)
             if target:
@@ -1074,7 +1158,7 @@ def main():
     w.add_argument("--title", required=True)
     w.add_argument("--folder", default="")
     w.add_argument("--slug", default="")
-    w.add_argument("--status", default="active")
+    w.add_argument("--status", default="stable", help="draft, stable or deprecated (legacy words map, #366)")
     w.add_argument("--author", default="")
     w.add_argument("--tags", default="")
     w.add_argument("--body", default="")
@@ -1116,6 +1200,19 @@ def main():
     vf.add_argument("--author", default="")
     vf.add_argument("--by", default="")
 
+    rt = sub.add_parser("retire", help="Deprecate a concept and point at its replacement (OKF 5.4)")
+    rt.add_argument("--bundle", default="")
+    rt.add_argument("--path", required=True)
+    rt.add_argument("--superseded-by", default="")
+    rt.add_argument("--reason", default="")
+    rt.add_argument("--author", default="")
+
+    mv = sub.add_parser("move", help="Move or rename a concept; leave a deprecated tombstone")
+    mv.add_argument("--bundle", default="")
+    mv.add_argument("--path", required=True)
+    mv.add_argument("--to", required=True)
+    mv.add_argument("--author", default="")
+
     r = sub.add_parser("repair-frontmatter", help="Recover legacy string values and report ambiguous frontmatter")
     r.add_argument("--bundle", default="")
     r.add_argument("--dry-run", action="store_true")
@@ -1128,6 +1225,8 @@ def main():
         "pack": cmd_pack,
         "repair-frontmatter": cmd_repair_frontmatter,
         "verify": cmd_verify,
+        "retire": cmd_retire,
+        "move": cmd_move,
     }[args.cmd]
     try:
         return fn(args)

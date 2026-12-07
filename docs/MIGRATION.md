@@ -24,9 +24,10 @@ nothing.
 | `index` | #364 | `index.md` below the bundle root loses its frontmatter. A missing `# heading` comes from `title`. The root index is left for #368. |
 | `log` | #364 | `log.md` loses its frontmatter and gets `## YYYY-MM-DD` headings, newest first. Text before the first entry stays under the title. |
 | `trust` | #365 | `timestamp` and `author` become `generated: {by, at}`. `verified: true` becomes a current event by `okf-migrate/0.3`, so readers report it as machine-confirmed. `verified: false` and boolean `generated` leave no event. |
+| `lifecycle` | #366 | `status` becomes `draft`, `stable` or `deprecated` (OKF v0.3 section 5.4). The old word stays verbatim under `x-rkc-review` for `/research/` nodes and `x-sbc-record` elsewhere. A workflow word with no mapping (`open`, `done`, `published`) becomes `stable`, because the old readers treated it as current; it is kept the same way and counted in `unmapped_status`, so a checker can offer a ticket. A deprecated node named by exactly one inbound `supersedes` edge gets `superseded_by`. `truth_state: superseded` moves under `x-sbc-legacy` once `superseded_by` says the same. |
 | `edges` | #369 | Each `links` entry gets both `target` and `to` (same value) for one release. Every in-bundle edge that the body does not link yet gets a plain body link under `## Related`, so OKF-only readers see it. Lines are only added. An entry whose `target` and `to` disagree is held. |
 
-Pick steps with `--steps yaml,index`. The default runs all five.
+Pick steps with `--steps yaml,index`. The default runs all six.
 
 ## What a legacy value means
 
@@ -64,3 +65,18 @@ A copy of a 2,512-file working bundle (not published): 2,509 files changed,
 0 held, retrieval snapshot unchanged for 2,469 concepts, second run 0
 changes. OKF validator errors went from 111 E002, 41 E004 and 6 E007 to
 none. 211 W103 warnings remain for 13 unmapped display names.
+
+## Retire or move a concept (#366)
+
+Never delete a concept. Retire it, so links and stored references keep working:
+
+```bash
+python3 scripts/sbc_common.py retire --path /concepts/old.md --superseded-by /concepts/new.md --reason "Recounted."
+python3 scripts/sbc_common.py move --path /concepts/old.md --to /archive/old.md
+```
+
+`retire` keeps the file, its definition and its `verified` history, sets
+`status: deprecated` and `superseded_by`, adds one body link to the
+replacement and a `log.md` entry. `move` writes the concept at the new path
+and leaves a short deprecated tombstone at the old one. Packs follow
+`superseded_by` first, and recall skips deprecated concepts.

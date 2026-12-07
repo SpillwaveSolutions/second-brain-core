@@ -1,7 +1,7 @@
 ---
 type: AgentIdentity
 title: Northstar Agent Identity
-status: active
+status: stable
 tags:
   - sample
   - northstar
@@ -14,6 +14,7 @@ generated:
   at: "2026-08-15T21:00:00Z"
 x-sbc-legacy:
   author: "Grok Bot: Second Brain Core"
+x-sbc-record: active
 ---
 
 # Northstar Agent Identity

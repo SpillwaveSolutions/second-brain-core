@@ -60,10 +60,11 @@ except ImportError:  # pragma: no cover - reported by main()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from okf_v03 import dump_frontmatter  # noqa: E402
 from okf_edges import EdgeConflict, edge_target, mirror_body, same_edges, transition_links  # noqa: E402
+from okf_lifecycle import RECORD_KEY, REVIEW_KEY, map_status  # noqa: E402
 
 MIGRATION_ACTOR = "okf-migrate/0.3"
 LEGACY_KEY = "x-sbc-legacy"
-STEPS = ("yaml", "index", "log", "trust", "edges")
+STEPS = ("yaml", "index", "log", "trust", "edges", "lifecycle")
 ACTOR_RE = re.compile(r"^([^\s/:]+/\S+|[A-Za-z][A-Za-z0-9+.-]*:\S+)$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _OPEN = re.compile(r"^---[ \t]*\r?\n")
@@ -284,6 +285,46 @@ def step_trust(meta: dict, legacy: dict, ctx: dict) -> list[str]:
     return notes
 
 
+def step_lifecycle(meta: dict, legacy: dict, rel: str, ctx: dict) -> list[str]:
+    """#366: OKF v0.3 section 5.4 status words, superseded_by, truth_state.
+
+    The old word stays verbatim under x-rkc-review (research nodes) or
+    x-sbc-record (everything else). A word with no mapping (a workflow word
+    such as ``open`` or ``published``) stays current, as the old readers
+    treated it, and is counted in ``unmapped_status``. A deprecated node with exactly one inbound ``supersedes``
+    edge gets ``superseded_by``. A legacy ``truth_state: superseded`` moves
+    under x-sbc-legacy once ``superseded_by`` says the same thing.
+    """
+    notes = []
+    word = meta.get("status")
+    if word not in (None, ""):
+        new, keep = map_status(word)
+        if new is None:
+            # The old readers treated every word but superseded/rejected as
+            # current, so a workflow word (open, done, published) stays current.
+            # It is counted so a checker can offer a ticket for a better home.
+            ctx["unmapped_status"][str(word)] += 1
+            new, keep = "stable", word
+            notes.append(f"status {word!r} has no OKF mapping: kept current, as the old readers did")
+        if new != word:
+            key = REVIEW_KEY if rel.startswith("/research/") else RECORD_KEY
+            if key in meta and meta[key] != keep:
+                legacy["status"] = word
+            else:
+                meta[key] = keep
+            meta["status"] = new
+            notes.append(f"status {word!r} -> {new!r}, word kept under {key}")
+    if meta.get("status") == "deprecated" and not meta.get("superseded_by"):
+        replacement = ctx.get("replaced_by", {}).get(rel)
+        if replacement:
+            meta["superseded_by"] = replacement
+            notes.append("superseded_by from the inbound supersedes edge")
+    if meta.get("superseded_by") and meta.get("truth_state") in ("superseded", "archived"):
+        legacy["truth_state"] = meta.pop("truth_state")
+        notes.append("truth_state retired in favor of superseded_by")
+    return notes
+
+
 def _heading(body: str) -> bool:
     for line in body.splitlines():
         if line.strip():
@@ -428,6 +469,11 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
         record["notes"] += step_trust(meta, legacy, ctx)
         if meta != old or legacy != before_legacy:
             record["steps"].append("trust")
+    if "lifecycle" in steps and not is_index and rel != "/index.md":
+        snapshot = (dict(meta), dict(legacy))
+        record["notes"] += step_lifecycle(meta, legacy, rel, ctx)
+        if (meta, legacy) != snapshot:
+            record["steps"].append("lifecycle")
     added_body: list[str] = []
     if "edges" in steps and isinstance(meta.get("links"), list):
         # #369: target and to both set for one release; every in-bundle edge
@@ -490,6 +536,9 @@ def _check_lossless(old: dict, new: dict) -> None:
             # #369 adds the transition key to each edge; the edges are the same.
             if key == "links" and same_edges(value, new.get("links")):
                 continue
+            # #366 keeps the old status word verbatim under the plugin's x- key.
+            if key == "status" and encoded in (kept.get(RECORD_KEY), kept.get(REVIEW_KEY)):
+                continue
             raise Held(f"legacy value for {path} would be lost")
 
 
@@ -517,6 +566,8 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None) -> 
         "actor_map": actor_map or {},
         "now": now or _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "unmapped": Counter(),
+        "unmapped_status": Counter(),
+        "replaced_by": replaced_by(bundle) if "lifecycle" in set(steps) else {},
     }
     changed, held, by_step = [], [], Counter()
     total = 0
@@ -549,9 +600,39 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None) -> 
         "held": len(held),
         "by_step": dict(sorted(by_step.items())),
         "unmapped_authors": dict(ctx["unmapped"].most_common()),
+        "unmapped_status": dict(ctx["unmapped_status"].most_common()),
         "changes": changed,
         "holds": held,
     }
+
+
+def replaced_by(bundle: Path) -> dict:
+    """Old path -> new path for every concept named by exactly one ``supersedes`` edge.
+
+    Edges may name a bundle path or a node id (RKC). Unreadable files are
+    skipped here; the main pass holds them.
+    """
+    by_id, edges = {}, []
+    for path in bundle_files(bundle):
+        rel = "/" + path.relative_to(bundle).as_posix()
+        try:
+            block, _ = split_frontmatter(path.read_text(encoding="utf-8"))
+            if block is None:
+                continue
+            meta, _ = legacy_read(block)
+        except (Held, yaml.YAMLError, UnicodeDecodeError, OSError):
+            continue
+        if isinstance(meta.get("id"), str):
+            by_id[meta["id"]] = rel
+        for link in meta.get("links") or []:
+            if isinstance(link, dict) and link.get("rel") == "supersedes" and edge_target(link):
+                edges.append((rel, str(edge_target(link))))
+    found: dict[str, set] = {}
+    for new, target in edges:
+        old = target if target.startswith("/") else by_id.get(target)
+        if old and old != new:
+            found.setdefault(old, set()).add(new)
+    return {old: next(iter(news)) for old, news in found.items() if len(news) == 1}
 
 
 def graph_snapshot(bundle: Path) -> dict:
