@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from okf_v03 import dump_frontmatter as _okf_dump_frontmatter, quote as _okf_quote  # noqa: E402
 from okf_edges import body_link_targets, edge_target, encode_target, mirror_body, strip_mirror, transition_links  # noqa: E402
 from okf_lifecycle import RECORD_KEY, STATUS_MAP, superseded_by, write_status  # noqa: E402
+import okf_rank  # noqa: E402
 
 
 OWNED_TYPES = {
@@ -1030,7 +1031,21 @@ def render_with_count(render, root, included, concepts, hops, budget):
     return render(root, included, concepts, hops, reported, budget), reported
 
 
-def pack_paths(root, concepts, hops, max_nodes):
+def rank_signals(concepts) -> dict:
+    """Derived ranking signals per concept (#370). Reported in packs when ranking is on."""
+    edges = []
+    for path, c in concepts.items():
+        for link in c["meta"].get("links") or []:
+            target = edge_target(link)
+            if target and isinstance(link, dict):
+                edges.append((path, target, link.get("rel")))
+    counts = okf_rank.inbound_counts(edges)
+    return {p: okf_rank.signals(c["meta"], trust_tier(c["meta"]), counts.get(p)) for p, c in concepts.items()}
+
+
+def pack_paths(root, concepts, hops, max_nodes, signals=None):
+    """Outbound BFS from root. With ``signals`` (OKF_RANK=derived), each hop's
+    neighbors are ordered by derived signals instead of encounter order."""
     def neighbors(path: str):
         c = concepts.get(path)
         if not c:
@@ -1058,9 +1073,11 @@ def pack_paths(root, concepts, hops, max_nodes):
         seen.add(node)
         included.append(node)
         if d < hops:
-            for n in neighbors(node):
-                if n not in seen:
-                    frontier.append((n, d + 1))
+            nxt = [n for n in dict.fromkeys(neighbors(node)) if n not in seen]
+            if signals:
+                nxt.sort(key=lambda n: okf_rank.rank_key(signals[n]) if n in signals else (9,))
+            for n in nxt:
+                frontier.append((n, d + 1))
 
     return included
 
@@ -1095,7 +1112,8 @@ def cmd_pack(args) -> int:
     summary = bool(getattr(args, "summary", False))
     window, budget = resolve_pack_budget(args)
 
-    included = pack_paths(root, concepts, hops, max_nodes)
+    signals = rank_signals(concepts) if okf_rank.enabled() else None
+    included = pack_paths(root, concepts, hops, max_nodes, signals)
 
     render = render_pack_summary if summary else render_context_pack
     text, _ = render_with_count(render, root, included, concepts, hops, budget)
@@ -1136,6 +1154,8 @@ def cmd_pack(args) -> int:
                 "hops": hops,
                 "tiny": tiny,
                 "overlay": str(overlay) if overlay else None,
+                "rank": "derived" if signals else "encounter",
+                **({"signals": {p: signals[p] for p in included if p in signals}} if signals else {}),
             }
         )
     )
