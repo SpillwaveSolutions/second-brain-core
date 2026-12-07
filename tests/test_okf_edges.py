@@ -130,7 +130,7 @@ class TestMigrationMirrorsEveryEdge(unittest.TestCase):
                 links.append({key: rng.choice(names), "rel": rng.choice(["related_to", "documents", "depends_on"])})
             if rng.random() < 0.2:
                 links.append({"target": "https://example.com/x", "rel": "cites"})
-            lines = ["---", "type: Concept", f"title: Node {rel}", "timestamp: 2026-01-01T00:00:00Z",
+            lines = ["---", "type: Concept", f"title: Node {rel}", "timestamp: \"2026-01-01T00:00:00Z\"",
                      "author: grok-bot/demo"]
             if links:
                 lines.append("links:")
@@ -149,10 +149,11 @@ class TestMigrationMirrorsEveryEdge(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = Path(tmp)
             self.build(bundle)
-            before = m.graph_snapshot(bundle)
+            before = m.retrieval_view(bundle, legacy=True)
             report = m.run(bundle, apply=True, now=NOW)
             self.assertEqual(report["held"], 0, report["holds"][:3])
-            self.assertEqual(m.graph_snapshot(bundle), before)
+            self.assertTrue(report["retrieval_check"]["ok"], report["retrieval_check"])
+            self.assertEqual(m.retrieval_view(bundle, legacy=False)["concepts"], before["concepts"])
             okf = okf_only_edges(bundle)
             for rel, wanted in typed_edges(bundle).items():
                 self.assertLessEqual(wanted, okf[rel], rel)
@@ -168,7 +169,8 @@ class TestMigrationMirrorsEveryEdge(unittest.TestCase):
         text = ("---\ntype: Concept\ntitle: T\nlinks:\n  - target: /a.md\n    to: /b.md\n    rel: r\n---\n\n# T\n")
         with self.assertRaises(m.Held):
             m.migrate_text("/c.md", text, {"steps": set(m.STEPS), "actor_map": {}, "now": NOW,
-                                           "unmapped": __import__("collections").Counter()})
+                                           "unmapped": __import__("collections").Counter(),
+                                           "layout_accepted": []})
 
 
 if __name__ == "__main__":
