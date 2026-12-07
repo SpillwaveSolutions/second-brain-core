@@ -526,6 +526,15 @@ class TestApplySafety(unittest.TestCase):
         report = m.run(self.bundle, apply=True, now=NOW)
         self.assertTrue(report["applied"], report.get("error"))
 
+    def test_held_neighbor_does_not_fail_the_check(self):
+        # b.md is held (duplicate key). a.md links to it. The strict reader cannot
+        # open b.md before or after, so a's pack is compared without it.
+        (self.bundle / "concepts" / "b.md").write_text("---\ntype: Concept\ntitle: b\ntitle: c\nauthor: A: B\n---\n")
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertEqual([h["path"] for h in report["holds"]], ["/concepts/b.md"])
+        self.assertTrue(report["retrieval_check"]["ok"], report["retrieval_check"])
+        self.assertFalse(report["retrieval_check"]["recall_ready"])
+
     def test_permissions_are_kept(self):
         m.run(self.bundle, apply=True, now=NOW)
         self.assertEqual((self.bundle / "concepts" / "a.md").stat().st_mode & 0o777, 0o600)

@@ -1026,20 +1026,31 @@ def retrieval_view(bundle: Path, *, legacy: bool) -> dict:
 
 def compare_views(before: dict, after: dict, held: set, repaired: dict) -> dict:
     """Equal outside held files, except fields the verified Core repair corrected."""
-    diff = []
+    diff, now_readable = [], []
+
+    def visible(view):
+        # A held file is not touched. Whether a strict reader can open it is
+        # the same before and after, so it is left out of every pack.
+        return {**view, "pack": [p for p in view["pack"] if p not in held]}
+
     for rel in sorted(before["concepts"].keys() | after["concepts"].keys()):
         if rel in held:
             continue
         a, b = before["concepts"].get(rel), after["concepts"].get(rel)
+        if a is None and b is not None and rel in before["errors"]:
+            now_readable.append(rel)  # the legacy reader failed; now it reads
+            continue
         if a is None or b is None:
             diff.append(rel)
             continue
+        a, b = visible(a), visible(b)
         fixed = repaired.get(rel, set())
         if any(a[k] != b[k] for k in a if k not in fixed):
             diff.append(rel)
     unreadable = sorted(after["errors"])
     return {
         "concepts": len(after["concepts"]),
+        "now_readable": now_readable[:50],
         "changed": diff[:50],
         "ok": not diff and not (set(unreadable) - held),
         "recall_ready": not unreadable,
