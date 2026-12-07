@@ -9,12 +9,24 @@ its own work. Nobody rechecks nodes by hand. Tickets: planning-board #363,
 python3 scripts/okf_migrate.py detect --bundle knowledge   # exit 10: migration needed
 python3 scripts/okf_migrate.py plan   --bundle knowledge --summary
 python3 scripts/okf_migrate.py apply  --bundle knowledge --actor-map actors.json
+python3 scripts/okf_migrate.py recover --bundle knowledge  # only after an interrupted apply
 ```
 
-`plan` never writes. `apply` writes each file atomically, then compares
-what retrieval sees before and after (`retrieval_check`). Run it on a clean
-Git tree so the commit diff is the full record. A second run changes
-nothing.
+`plan` never writes. `apply` writes all planned files or none:
+
+1. Every original is saved to `.okf-migrate-journal/` (with a manifest of
+   checksums and permission bits) before the first file is replaced.
+2. Each file is replaced atomically and keeps its permission bits.
+3. The real Core readers then run over the whole bundle and the result is
+   compared with what the legacy reader saw (`retrieval_check`).
+4. On any error, or any retrieval difference, every file is restored from
+   the journal and the report carries `rollback`. On success the journal is
+   removed.
+
+If the process is killed mid-run, the journal stays. `apply` refuses to run
+over it (exit 4). `recover` restores each file still holding the migrated
+bytes, refuses any file someone edited since, and removes the journal once
+nothing is refused. A second `apply` changes nothing.
 
 ## Steps
 
@@ -30,11 +42,28 @@ Pick steps with `--steps yaml,index`. The default runs all five.
 
 ## What a legacy value means
 
-The old readers tried YAML first and fell back to a line parser when YAML
-failed, which is how `author: Grok Bot: Articles` was read. The migration
-reads each file the same way, so every value keeps the meaning it had
-before. Unquoted `true` and `false` in the line parser are booleans,
-because the old writers quoted the strings.
+The value a writer was given decides, not what a reader made of it. The
+tests use the writers' typed inputs as the oracle, never the migration's
+own reader.
+
+- **Old Core CLI records.** The b7fe2d6 CLI wrote `f"{key}: {value}"` with
+  no quoting, so `title: 007` was the string "007" and `title: null` the
+  string "null". Any record in that layout (starts with `type:` or
+  `okf_version:`, bare UTC clock) goes through Core's verified repair
+  (`sbc_common.repair_frontmatter_text`, #363). It quotes what has one
+  reading and raises on the rest; a raised record is held byte for byte.
+  Bytes cannot tell a `tags:` key from an author value that held
+  `"a\ntags:\n  - off"`, so a record with lists is held by default.
+- **`--writer brain`.** An operator's assertion that the legacy records came
+  from working-knowledge's `brain.py`. That writer kept tags and links in
+  separate fields and wrote every other value as a string (booleans only for
+  `verified`/`generated`). With the flag, records whose every line fits that
+  layout are accepted (`layout_accepted` lists each one), and plain values
+  YAML typed as numbers, dates, nulls or booleans get their source spelling
+  back.
+- **Other authored YAML** is authoritative. When YAML fails, the line parser
+  the old readers fell back to is used, which is how `author: Grok Bot:
+  Articles` was read.
 
 ## Nothing is lost
 
@@ -45,6 +74,16 @@ Before a file is written, two checks run:
 2. Every legacy key and value is still in the new mapping, or verbatim
    under `x-sbc-legacy`. YAML comments are kept there too. Body lines are
    compared as a multiset, so a log or index rewrite cannot drop a line.
+
+Also held, never guessed: duplicate keys (YAML keeps only the last), a
+value that `x-sbc-legacy` already holds differently, and `verified: true`
+next to a timestamp that is not a valid date. Explicit nulls are listed
+under `x-sbc-legacy.null_keys`. Index and log metadata the body does not
+already say (type, author, timestamp) is kept in one trailing
+`<!-- x-sbc-legacy: {...} -->` comment.
+
+Only a real boolean `verified: true` becomes an event. A quoted `"true"` is
+a string; it is kept under `x-sbc-legacy` with no event.
 
 A file that fails a check is held unchanged and listed under `holds` with
 the reason. The checker turns holds into tickets.
@@ -60,7 +99,8 @@ writes a `human:` actor.
 
 ## Results on a real bundle
 
-A copy of a 2,512-file working bundle (not published): 2,509 files changed,
-0 held, retrieval snapshot unchanged for 2,469 concepts, second run 0
-changes. OKF validator errors went from 111 E002, 41 E004 and 6 E007 to
-none. 211 W103 warnings remain for 13 unmapped display names.
+A copy of a 2,513-file working bundle (not published), counts only. Without
+`--writer brain`: 2,269 files change, 241 held (219 with tags and links
+that bytes alone cannot prove, 16 ambiguous title spellings, 6 duplicate
+`rel` keys). With `--writer brain`: 2,474 change and 36 are held. The held
+files stay byte for byte and are listed for tickets.

@@ -17,6 +17,19 @@
   provenance to `generated`/`verified`. Each file is checked for lossless
   readback before it is written; anything doubtful is held, unchanged, in
   the report. See `docs/MIGRATION.md`.
+- Migration hardening after review (#363): the writer's typed input decides
+  a legacy value. Old Core CLI records go through Core's verified repair
+  (`007` and `null` stay strings; a possible multi-line value is held);
+  `--writer brain` asserts the brain.py layout. Duplicate keys, explicit
+  nulls, `x-sbc-legacy` collisions and index/log metadata are held or kept,
+  never dropped. Only a boolean `verified: true` becomes an event, and an
+  invalid timestamp holds it. `apply` journals every original, keeps
+  permission bits, compares the real Core recall and pack readers before
+  and after (including `_archive/`), and rolls everything back on any error
+  or difference; `recover` finishes a killed run. Log entries with the same
+  date keep their order, so a rerun is byte-stable.
+- `write` moves `generated.at` past the newest review when content changes
+  in the same second, so an edit always makes earlier reviews stale.
 - Writers emit OKF v0.3 shapes (#364, #365). Folder `index.md` pages and
   `log.md` carry no frontmatter; the log gets `## YYYY-MM-DD` headings,
   newest first. `write` records `generated: {by, at}` instead of
