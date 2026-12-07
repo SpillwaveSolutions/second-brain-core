@@ -58,12 +58,11 @@ def git(cwd, *args):
     )
 
 
-def test_colon_author_fails_loudly_then_repairs():
+def test_colon_author_requires_review_in_mixed_authored_yaml():
     """An unquoted colon value is invalid YAML (OKF v0.3 E002, planning-board#363).
 
-    validate reports it instead of hiding it behind a fallback parser, the
-    repair command quotes the value and nothing else, and then every reader
-    works again.
+    Validation and packing report the invalid field. Repair holds the complete
+    mixed-format document until the owner resolves its intended values.
     """
     with tempfile.TemporaryDirectory() as td:
         bundle = Path(td) / "knowledge"
@@ -96,21 +95,21 @@ def test_colon_author_fails_loudly_then_repairs():
         # An invalid plain author has no way to distinguish a literal hash
         # from the maintainer's annotation. Leave the entire file for review.
         r = run("repair-frontmatter", "--bundle", str(bundle))
-        assert r.returncode == 1 and "ambiguous # in author" in r.stdout, r.stdout
+        assert r.returncode == 1 and "strict source mapping unavailable" in r.stdout, r.stdout
         assert dest.read_bytes() == original.encode("utf-8")
-        # Once the maintainer moves the comment to its own line, the author
-        # is unambiguous. Preserve the standalone comment and all formatting.
+        # Moving the comment alone does not prove the remaining block's
+        # interpretation. Preserve every byte until the owner resolves it.
         original = original.replace("  # legacy actor string", "\r\n# legacy actor string")
         dest.write_bytes(original.encode("utf-8"))
-        r = run("repair-frontmatter", "--bundle", str(bundle), "--dry-run")
-        assert r.returncode == 0, r.stdout + r.stderr
-        assert dest.read_bytes() == original.encode("utf-8")
+        for flags in (["--dry-run"], []):
+            r = run("repair-frontmatter", "--bundle", str(bundle), *flags)
+            assert r.returncode == 1, r.stdout + r.stderr
+            assert dest.read_bytes() == original.encode("utf-8")
+        resolved = original.replace("Grok Bot: Second Brain Core", '"Grok Bot: Second Brain Core"')
+        dest.write_bytes(resolved.encode("utf-8"))
         r = run("repair-frontmatter", "--bundle", str(bundle))
-        assert r.returncode == 0, r.stdout + r.stderr
-        repaired = dest.read_bytes().decode("utf-8")
-        assert repaired == original.replace(
-            "Grok Bot: Second Brain Core", '"Grok Bot: Second Brain Core"'
-        ), repaired
+        assert r.returncode == 0 and not json.loads(r.stdout)["repaired"]
+        assert dest.read_bytes() == resolved.encode("utf-8")
 
         r = run("validate", "--bundle", str(bundle))
         assert r.returncode == 0, r.stdout + r.stderr
@@ -805,7 +804,7 @@ def test_dailydigest_is_cos_only():
 
 
 if __name__ == "__main__":
-    test_colon_author_fails_loudly_then_repairs()
+    test_colon_author_requires_review_in_mixed_authored_yaml()
     test_write_quotes_colon_author_and_tricky_title()
     test_sample_validates()
     test_four_pack_seeded_summary_and_lead_sources_are_read_only()

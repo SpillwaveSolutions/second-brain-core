@@ -181,16 +181,11 @@ def parse_frontmatter(text: str, *, lenient: bool = False, require_canonical: bo
                 return _parse_frontmatter_naive(block), body
             raise FrontmatterError("frontmatter is not a YAML mapping")
         if require_canonical:
-            _, fields = _repair_core_strings(block, meta, repairing=False)
-            if fields:
-                raise FrontmatterError("legacy string spelling in " + ", ".join(fields))
+            _check_core_strings(block, meta)
         return meta, body
     if not lenient:
         raise FrontmatterError("PyYAML is required for strict frontmatter parsing")
     return _parse_frontmatter_naive(block), body
-
-
-_PLAIN_LINE = re.compile(r"^([ \t]*(?:-[ \t]+)?([A-Za-z0-9_.-]+):[ \t]+)(\S.*?)([ \t]*\r?)$")
 
 
 # The old Core CLI wrote these schema-defined strings verbatim. A successful
@@ -213,19 +208,18 @@ def _has_string_fields(meta: dict) -> bool:
             and all(isinstance(meta[k], str) for k in _STRING_FIELDS.intersection(meta)))
 
 
-def _repair_core_strings(block: str, meta, *, repairing: bool) -> tuple[str, list[str]]:
-    """Edit scalar source spans, retaining comments, flow syntax, and the Markdown body."""
+def _check_core_strings(block: str, meta: dict) -> None:
+    """Diagnose ambiguous Core fields during strict preflight."""
     if not isinstance(meta, dict) or not isinstance(meta.get("type"), str) or meta["type"] not in OWNED_TYPES:
-        return block, []
+        return
     # The old writer put an unquoted UTC timestamp immediately before author.
     # That layout warrants checking, but cannot establish where a comment starts.
-    check_types = repairing or not _has_string_fields(meta) or _LEGACY_STAMP.search(block) is not None
+    check_types = not _has_string_fields(meta) or _LEGACY_STAMP.search(block) is not None
     if not check_types and not _INLINE_HASH.search(block):
-        return block, []
+        return
     # Inspect tags without constructing dates. OKF accepts date-looking
     # timestamps, but an ordinary YAML reader must still get strings for tags.
     root = yaml.compose(block, Loader=yaml.SafeLoader)
-    edits = []
     seen = set()
     for key, node in root.value:
         field = key.value
@@ -259,64 +253,138 @@ def _repair_core_strings(block: str, meta, *, repairing: bool) -> tuple[str, lis
             if not plain and (not is_string or item.style is None):
                 raise FrontmatterError(f"ambiguous {field} at line {line}; quote the intended string manually")
             if not is_string:
-                # An alias refers to the same node as its anchor. Changing an
-                # anchored sequence could also change an unrelated field.
-                if block[node.start_mark.index] in "&!":
-                    raise FrontmatterError(f"tagged or anchored {field} at line {line}; review and quote manually")
-                edits.append((start, end, field))
-    for start, end, _ in reversed(edits):
-        block = block[:start] + _okf_quote(block[start:end]) + block[end:]
-    try:
-        checked = _load_okf_yaml(block) if edits else meta
-    except yaml.YAMLError as exc:
-        raise FrontmatterError("could not verify string repair; quote the intended strings manually") from exc
-    if not _has_string_fields(checked):
+                raise FrontmatterError(f"legacy string spelling in {field} at line {line}; quote the intended value")
+    if not _has_string_fields(meta):
         raise FrontmatterError("inherited or ambiguous Core string field; quote the intended strings manually")
-    return block, list(dict.fromkeys(field for _, _, field in edits))
+
+
+# Every legacy write/init/index has a bare UTC timestamp. The current writer
+# quotes it. This identifies records needing the stronger check, never values.
+_RAW_CLOCK = re.compile(r"^timestamp: (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\r?$", re.M)
+_CLI_FIELDS = {
+    ("type", "title", "status", "timestamp", "author"),
+    ("type", "title", "timestamp"),
+    ("okf_version", "title", "description", "timestamp"),
+}
+
+
+def _cannot_verify(detail: str) -> FrontmatterError:
+    return FrontmatterError(f"{detail}. Verify the complete original metadata and re-emit it with the current "
+                            "serializer (quote literal strings). File held for owner review")
+
+
+def _repair_flat_cli(source: str) -> tuple[str, list[str]]:
+    """Recover only fixed, flat CLI records with one literal string per line."""
+    expected = {}
+    lines = source.split("\n")
+    changed = []
+    crlf = source.endswith("\r\n")
+    for number, line in enumerate(lines[1:-1], 2):
+        if line.endswith("\r") != crlf:
+            raise _cannot_verify(f"ambiguous carriage return or mixed line ending at line {number}")
+        key, sep, value = line.removesuffix("\r").partition(": ")
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or key in expected:
+            raise _cannot_verify(f"ambiguous legacy field or list boundary at line {number}")
+        if _INLINE_HASH.search(value):
+            raise _ambiguous_hash(key, number)
+        # YAML properties, quoting, escapes, block/flow syntax, whitespace
+        # boundaries and continuations can have two distinct interpretations.
+        if (not re.fullmatch(r"[\w./+\-][\w ./:,+#\-]*", value)
+                or value.endswith(" ") or value.startswith("- ")):
+            raise _cannot_verify(f"ambiguous legacy spelling of {key} at line {number}")
+        expected[key] = value
+    if tuple(expected) not in _CLI_FIELDS:
+        raise _cannot_verify("legacy key sequence or optional list boundaries are ambiguous")
+    if tuple(expected) == ("type", "title", "timestamp") and expected["type"] != "Index":
+        raise _cannot_verify("unrecognized legacy catalog index")
+    if "okf_version" in expected and expected["okf_version"] != "0.2":
+        raise _cannot_verify("unrecognized legacy index version")
+    if "type" in expected and expected["type"] not in OWNED_TYPES and expected["type"] != "Index":
+        raise _cannot_verify("unrecognized Core record type")
+    # The legacy CLI supplied every field in these layouts as a string.
+    # Independently decode each spelling, quoting only fields needing it.
+    for i, (key, value) in enumerate(expected.items(), 1):
+        if key == "timestamp":
+            continue
+        try:
+            decoded = yaml.safe_load("v: " + value)["v"]
+        except (yaml.YAMLError, ValueError, OverflowError):
+            decoded = None
+        if decoded != value:
+            lines[i] = lines[i].replace(": " + value, ": " + _okf_quote(value), 1)
+            changed.append(key)
+    if changed:
+        # Use current writer syntax for the verified timestamp on migration.
+        i = list(expected).index("timestamp") + 1
+        value = expected["timestamp"]
+        lines[i] = lines[i].replace(value, _okf_quote(value), 1)
+        changed.append("timestamp")
+    proposed = "\n".join(lines)
+    try:
+        actual = _load_okf_yaml(proposed)
+        matches = actual == expected and (not changed or yaml.safe_load(proposed) == expected)
+    except (yaml.YAMLError, ValueError, OverflowError):
+        matches = False
+    if not matches:
+        raise _cannot_verify("strict parse differs from the complete original string mapping")
+    return proposed, changed
+
+
+def _unicode_graph(block: str, *, normalize: bool) -> str:
+    """Include all tagged nodes, mapping entries, list order and alias references."""
+    root = yaml.compose(block, Loader=_OKFLoader)
+    if normalize:
+        pending, seen = [root], set()
+        while pending:
+            node = pending.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            if isinstance(node, yaml.MappingNode):
+                pending.extend(child for pair in node.value for child in pair)
+            elif isinstance(node, yaml.SequenceNode):
+                pending.extend(node.value)
+            elif _SURROGATE.search(node.value):
+                node.value = node.value.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+    return yaml.serialize(root, allow_unicode=True)
 
 
 def repair_frontmatter_text(text: str, *, normalized_lines: list[int] | None = None) -> tuple[str, list[str]]:
-    """Recover string values whose original spelling can be established."""
     bounds = _frontmatter_bounds(text)
     if bounds is None:
         return text, []
     if yaml is None:
         raise FrontmatterError("PyYAML is required to verify frontmatter repairs")
-    start, end, _ = bounds
-    lines = text[start:end].split("\n")
-    fixed = []
-    while True:
+    start, end, body_start = bounds
+    source = text[start:end]
+    cli_prefix = source.startswith(("\ntype: ", "\nokf_version: "))
+    # A fence can itself have been part of an old CLI argument. Never choose
+    # between possible record boundaries using the Markdown body as evidence.
+    if cli_prefix and _FENCE.search(text, body_start) and _RAW_CLOCK.search(text, start):
+        raise _cannot_verify("multiple possible legacy closing fences")
+    if cli_prefix and _RAW_CLOCK.search(source):
+        proposed, fields = _repair_flat_cli(source)
+        return text[:start] + proposed + text[end:], fields
+
+    # Outside the proven legacy layouts, authored YAML is authoritative.
+    # Only the verified Unicode token repair may change its bytes.
+    try:
+        normalized, changed = _normalize_legacy_unicode(source)
+    except (FrontmatterError, yaml.YAMLError) as exc:
+        raise _cannot_verify(f"strict source mapping unavailable ({exc})") from exc
+    if not changed:
         try:
-            meta = _load_okf_yaml("\n".join(lines))
-            break
-        except yaml.MarkedYAMLError as exc:
-            mark = exc.problem_mark
-            if mark is None or mark.line >= len(lines):
-                return text, []
-            line = mark.line
-        except yaml.YAMLError:
-            return text, []
-        # A malformed flow collection or block scalar needs human review.
-        match = _PLAIN_LINE.fullmatch(lines[line])
-        if match is None or match[3][0] in "\"'[{|>&*!":
-            return text, []
-        raw = match[3]
-        if _INLINE_HASH.search(raw):
-            raise _ambiguous_hash(match[2], line + 1)
-        # A syntax error elsewhere can be reported at the next valid key.
-        try:
-            _load_okf_yaml(f"k: {raw}")
-        except yaml.YAMLError:
-            lines[line] = match[1] + _okf_quote(raw) + match[4]
-            fixed.append(match[2])
-        else:
-            return text, []
-    block, changed_lines = _normalize_legacy_unicode("\n".join(lines))
-    block, string_keys = _repair_core_strings(block, meta, repairing=bool(fixed or changed_lines))
-    fixed.extend(string_keys)
+            parse_frontmatter(text, require_canonical=True)
+        except FrontmatterError as exc:
+            raise _cannot_verify(f"strict source mapping unavailable ({exc})") from exc
+        return text, []
+    new = text[:start] + normalized + text[end:]
+    parse_frontmatter(new, require_canonical=True)
+    if _unicode_graph(source, normalize=True) != _unicode_graph(normalized, normalize=False):
+        raise _cannot_verify("Unicode repair changes the complete typed YAML mapping")
     if normalized_lines is not None:
-        normalized_lines.extend(changed_lines)
-    return text[:start] + block + text[end:], fixed
+        normalized_lines.extend(changed)
+    return new, []
 
 
 def _legacy_value(raw: str) -> str:

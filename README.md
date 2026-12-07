@@ -38,15 +38,21 @@ any repairs in the bundle's owned session before enabling strict validation.
 python3 scripts/sbc_common.py repair-frontmatter --bundle PATH --dry-run
 ```
 
-Review the `unrepaired` entries even if other files are repairable. The
-legacy CLI emitted string tags such as `off` and `007` without quotes.
-Core uses their source spelling during repair. An unquoted string such as
-`title: Sprint #2` can contain either a literal hash or a YAML comment.
-The old writer accepted a custom body, so a heading or WriteEvent actor line
-cannot settle that question. Preflight reports the field and line, leaves the
-file intact, and exits nonzero. The owner can quote the value as
-`title: "Sprint #2"` or write `title: "Sprint" #2` for a comment, then rerun
-the dry-run.
+The old Core CLI wrote strings verbatim. Preflight can automatically repair a
+flat Core record, catalog index, or bundle index when its complete sequence of
+single-line fields matches the old writer and every value is unambiguous. It
+compares the entire proposed YAML mapping to the original strings before
+writing. In authored YAML it can normalize a verified Unicode escape pair
+while preserving the complete typed mapping.
+
+Review every `unrepaired` entry, including files that already parse as YAML.
+For example, a newline inside an old author argument could emit the same
+bytes as a separate tags list. Unquoted hash suffixes, explicit YAML syntax
+in a possible legacy string, and embedded fences can also have multiple
+interpretations. Preflight leaves these files intact. The owner needs the
+original inputs or another authoritative source to confirm **all** fields,
+list boundaries and types before re-emitting the frontmatter with the
+current serializer. Preserve the Markdown body and rerun the dry-run.
 
 A write persists the concept and its audit event before the post-write hook
 validates the bundle. A later validation or pack failure on a legacy file

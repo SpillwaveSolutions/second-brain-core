@@ -161,8 +161,8 @@ class BundlePreflightTest(unittest.TestCase):
             page.write_bytes(source)
             result = self.cli("repair-frontmatter", bundle)
             self.assertEqual(result.returncode, 0, result.stdout)
-            self.assertEqual(page.read_bytes(), source.replace(
-                b"title: Synthetic: probe#2", b'title: "Synthetic: probe#2"'))
+            self.assertEqual(parse_frontmatter(page.read_text())[0]["title"], "Synthetic: probe#2")
+            self.assertEqual(page.read_bytes().split(b"\n---\n", 1)[1], source.split(b"\n---\n", 1)[1])
 
     def test_legacy_cli_pair_retains_values_or_requires_an_owner_decision(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -185,12 +185,14 @@ class BundlePreflightTest(unittest.TestCase):
                 self.assertIn("ambiguous # in title", problems["/identities/fixture.md"])
                 self.assertEqual(identity.read_bytes(), original)
                 self.assertEqual(event.read_bytes(), original_event)
-            # Only the file owner can confirm each literal string.
-            unquoted = b"author: Laptop: Fixture #7"
-            quoted = b'author: "Laptop: Fixture #7"'
-            event.write_bytes(original_event.replace(unquoted, quoted))
-            identity.write_bytes(original.replace(unquoted, quoted).replace(
-                b"title: Synthetic: probe #2", b'title: "Synthetic: probe #2"'))
+            # An owner verifies the complete mapping, including list boundaries,
+            # and emits it in the current format. Partial quoting is insufficient.
+            for path, raw in ((identity, original), (event, original_event)):
+                safe = raw.replace(b"author: Laptop: Fixture #7", b'author: "Laptop: Fixture #7"')
+                safe = safe.replace(b"title: Synthetic: probe #2", b'title: "Synthetic: probe #2"')
+                safe = safe.replace(b"  - off", b'  - "off"').replace(b"  - 007", b'  - "007"')
+                meta, body = parse_frontmatter(safe.decode())
+                path.write_text(dump_frontmatter(meta) + "\n" + body)
             result = self.cli("repair-frontmatter", bundle)
             self.assertEqual(result.returncode, 0, result.stdout)
             meta, body = parse_frontmatter(identity.read_text())
@@ -244,7 +246,11 @@ class BundlePreflightTest(unittest.TestCase):
             result = self.cli("repair-frontmatter", bundle)
             self.assertEqual(result.returncode, 1, result.stdout)
             self.assertEqual(page.read_bytes(), source)
-            page.write_bytes(source.replace(b"title: Issue #2", b"title: 'Issue #2'"))
+            partly_resolved = source.replace(b"title: Issue #2", b"title: 'Issue #2'")
+            page.write_bytes(partly_resolved)
+            self.assertEqual(self.cli("repair-frontmatter", bundle).returncode, 1)
+            self.assertEqual(page.read_bytes(), partly_resolved)
+            page.write_bytes(partly_resolved.replace(b"[off, 007, 2026-12-06", b"['off', '007', '2026-12-06'"))
             result = self.cli("repair-frontmatter", bundle)
             self.assertEqual(result.returncode, 0, result.stdout)
             meta, _ = parse_frontmatter(page.read_text())
@@ -272,6 +278,12 @@ class BundlePreflightTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stdout)
             self.assertEqual(page.read_bytes(), source)
             resolved = source.replace(b"author: Laptop: Fixture #7", b'author: "Laptop: Fixture #7"')
+            page.write_bytes(resolved)
+            result = self.cli("repair-frontmatter", page.parent)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            self.assertEqual(page.read_bytes(), resolved)
+            # Confirm the whole event, retaining the explicit comment.
+            resolved = resolved.replace(b"timestamp: 2026-12-06T23:23:07Z", b'timestamp: "2026-12-06T23:23:07Z"')
             page.write_bytes(resolved)
             result = self.cli("repair-frontmatter", page.parent)
             self.assertEqual(result.returncode, 0, result.stdout)
@@ -385,12 +397,13 @@ class BundlePreflightTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("/index.md", result.stdout)
                 self.assertEqual(result.stderr, "")
-            root_index.write_text("---\nupdated: 2026-02-30\nauthor: Bot: Synthetic\n---\n")
+            root_index.write_text("---\nokf_version: 0.2\ntitle: 2026-02-30\ndescription: Bot: Synthetic\n"
+                                  "timestamp: 2026-12-06T12:00:00Z\n---\n")
             dry = json.loads(self.cli("repair-frontmatter", bundle, "--dry-run").stdout)
             self.assertEqual([r["path"] for r in dry["repaired"]], ["/index.md"])
             self.assertEqual(self.cli("repair-frontmatter", bundle).returncode, 0)
             self.assertEqual(self.cli("validate", bundle).returncode, 0)
-            self.assertEqual(parse_frontmatter(root_index.read_text())[0]["updated"], "2026-02-30")
+            self.assertEqual(parse_frontmatter(root_index.read_text())[0]["title"], "2026-02-30")
             self.assertEqual(historical.read_bytes(), excluded_text)
             self.assertEqual(external.read_bytes(), excluded_text)
 

@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Exercise the pinned historical CLI without network access during tests.
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -21,6 +23,9 @@ jobs:
         run: |
           python3 tests/test_sbc.py
           python3 tests/test_okf_v03.py
+          mkdir -p "$RUNNER_TEMP/legacy-core"
+          git archive b7fe2d66384ce43ce60f7e0fe50c5f1d504656b9 scripts | tar -x -C "$RUNNER_TEMP/legacy-core"
+          python3 tests/test_legacy_migration.py --verify-writer "$RUNNER_TEMP/legacy-core/scripts/sbc_common.py"
           python3 tests/test_recall_contract.py
           python3 tests/test_three_host_hooks.py
       - name: Validate sample-knowledge
