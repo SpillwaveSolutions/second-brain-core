@@ -82,7 +82,8 @@ def same_edges(old, new) -> bool:
     """True when new differs from old only by the added transition key."""
     if not isinstance(old, list) or not isinstance(new, list) or len(old) != len(new):
         return old == new
-    for a, b in zip(old, new):
+    for i, a in enumerate(old):
+        b = new[i]
         if isinstance(a, dict) and isinstance(b, dict):
             if edge_target(a) != edge_target(b):
                 return False
@@ -139,7 +140,7 @@ def encode_target(target: str) -> str:
 
 def mirror_line(link) -> str | None:
     dest = edge_target(link)
-    if not in_bundle(dest):
+    if dest is None or not in_bundle(dest):
         return None
     rel = link.get("rel") if isinstance(link, dict) else None
     label = posixpath.splitext(posixpath.basename(dest.split("#", 1)[0]))[0] or dest
@@ -160,7 +161,7 @@ def mirror_body(body: str, links, rel_path: str | None = None) -> tuple[str, lis
     added, wanted = [], set()
     for link in links:
         dest = edge_target(link)
-        if not in_bundle(dest):
+        if dest is None or not in_bundle(dest):
             continue
         key = _normalize(dest, None)
         if key in have or key in wanted:
@@ -197,7 +198,7 @@ def missing_mirrors(meta: dict, body: str, rel_path: str | None = None) -> list[
     out = []
     for link in meta.get("links") or [] if isinstance(meta, dict) else []:
         dest = edge_target(link)
-        if in_bundle(dest) and _normalize(dest, None) not in have:
+        if dest is not None and in_bundle(dest) and _normalize(dest, None) not in have:
             out.append(dest)
     return out
 
