@@ -914,7 +914,9 @@ def _mode(path: Path) -> int:
 
 def _write_atomic(path: Path, data: bytes, mode: int) -> None:
     """Replace one file. Keeps its permission bits; never widens them."""
-    tmp = path.with_name(f".okf-migrate-{os.getpid()}-{path.name}.tmp")
+    # A short name: the original may already sit at the file-name length limit.
+    tag = hashlib.sha256(path.name.encode("utf-8")).hexdigest()[:12]
+    tmp = path.with_name(f".okf-migrate-{os.getpid()}-{tag}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "wb") as fh:
