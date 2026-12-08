@@ -25,6 +25,17 @@
   `rank` and the signals used. Shared module `scripts/okf_rank.py`. It is
   promoted to the default only after the retrieval lab measures a gain on
   the #315 KPIs.
+- Tech Council round 8 on 0770575 (#363). Held, never guessed: a
+  non-ASCII space (U+00A0, U+3000, U+2000 to U+200A) at the edge of a value
+  the line reader would strip, a log list item left of its entry's content
+  column (wide bullets, ordered items), and an index or log title that
+  cannot become a one-line heading. One failed restore no longer stops a
+  rollback: the rest are restored and the journal is kept for a retry.
+  Cleanup errors are reported on every `recover` path. A list-valued
+  `status` no longer crashes the retrieval check. Known and accepted: a
+  body of only line breaks, and blank log lines, are normalized away (no
+  reader sees them), and a page with a bare CR is held even when nothing
+  else would change.
 - Tech Council round 7 on 401e14c (#363). Held, never guessed: bare CR
   line breaks anywhere in a file, frontmatter with vertical tab, form feed,
   NEL or Unicode line separators, and a log bullet one space in (a sibling

@@ -1310,8 +1310,9 @@ class TestCouncilRound5Bundle(unittest.TestCase):
         for make in (lambda p: p.mkdir() or (p / "notes.md").write_text("x"), lambda p: p.write_text("file")):
             tomb = self.bundle / m.TOMBSTONE
             make(tomb)
-            with self.assertRaisesRegex(m.Held, "did not write"):
-                m.recover(self.bundle)
+            result = m.recover(self.bundle)
+            self.assertIn("did not write", result["refused"][0]["reason"])
+            self.assertTrue(os.path.lexists(tomb))
             report = m.run(self.bundle, apply=True, now=NOW)
             self.assertIn("did not write", report["error"])
             self.assertEqual(self.x.read_text(), self.legacy)
@@ -1607,6 +1608,100 @@ class TestCouncilRound7Bundle(unittest.TestCase):
             result = m.recover(self.bundle)
         self.assertEqual(len(result["restored"]), 1)
         self.assertTrue(result["refused"])
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound8(unittest.TestCase):
+    """Tech Council round 8 on 0770575: one test per confirmed repro."""
+
+    def migrate(self, text, rel="/concepts/a.md"):
+        return m.migrate_text(rel, text, ctx())[0]
+
+    def test_c1_unicode_spaces_at_a_value_edge_are_held(self):
+        spaces = ["\u00a0", "\u3000"] + [chr(c) for c in range(0x2000, 0x200B)]
+        for sp in spaces:
+            for line in (f"author: A: B{sp}", f"author: {sp}A: B"):
+                text = f"---\ntype: Article\ntitle: T\ntimestamp: 2026-01-01\n{line}\n---\n"
+                with self.assertRaisesRegex(m.Held, "Unicode spacing", msg=repr(line)):
+                    self.migrate(text)
+
+    def test_c1_inner_unicode_space_is_kept(self):
+        out = self.migrate("---\ntype: Article\ntitle: T\ntimestamp: 2026-01-01\nauthor: A: B\u00a0C\n---\n")
+        self.assertIn("A: B\u00a0C", out)
+
+    def test_c2_siblings_left_of_the_content_column_are_held(self):
+        for body in ("# Log\n\n-   2026-01-01T01:00:00Z: a\n  - note\n-   2026-01-01T02:00:00Z: b\n",
+                     "# Log\n\n- 2026-01-01T01:00:00Z: a\n 1. note\n- 2026-01-01T02:00:00Z: b\n"):
+            with self.assertRaisesRegex(m.Held, "undated text", msg=body):
+                self.migrate(body, rel="/log.md")
+
+    def test_c3_titles_that_cannot_be_one_heading_line_are_held(self):
+        for rel, body in (("/c/index.md", "\nbody\n"), ("/log.md", "\n- 2026-01-01: a\n")):
+            kind = "Index" if "index" in rel else "Log"
+            with self.assertRaisesRegex(m.Held, "one-line heading", msg=rel):
+                self.migrate(f'---\ntype: {kind}\ntitle: "a\\u2028b"\n---\n' + body, rel=rel)
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound8Bundle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.bundle = self.tmp / "knowledge"
+        (self.bundle / "concepts").mkdir(parents=True)
+        (self.bundle / "index.md").write_text("# B\n")
+        self.legacy = '---\ntype: Concept\ntitle: {t}\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: Grok Bot: X\n---\n\n# x\n'
+        self.files = []
+        for name in ("a.md", "b.md"):
+            f = self.bundle / "concepts" / name
+            f.write_text(self.legacy.format(t=name[0]))
+            self.files.append(f)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_c5_one_failed_restore_does_not_stop_the_rollback(self):
+        def die(path, when):
+            if when == "after" and path == self.files[1]:
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            m.run(self.bundle, apply=True, now=NOW, fault=die)
+        real = m._write_atomic
+        state = {}
+
+        def flaky(path, data, mode):
+            if not state:
+                state["hit"] = True
+                raise PermissionError(13, "denied")
+            return real(path, data, mode)
+        with mock.patch.object(m, "_write_atomic", flaky):
+            result = m.recover(self.bundle)
+        self.assertEqual((len(result["restored"]), len(result["refused"])), (1, 1))
+        self.assertTrue((self.bundle / m.JOURNAL).exists())
+        second = m.recover(self.bundle)
+        self.assertEqual(second["refused"], [])
+        self.assertEqual([f.read_text() for f in self.files], [self.legacy.format(t=t) for t in "ab"])
+
+    def test_c4_cleanup_errors_are_reported_on_every_path(self):
+        journal = self.bundle / m.JOURNAL
+        journal.mkdir()
+        (journal / "committed").write_bytes(b"ok\n")
+        with mock.patch.object(m, "_discard_journal", side_effect=OSError(5, "I/O error")):
+            result = m.recover(self.bundle)
+        self.assertTrue(result["committed"])
+        self.assertTrue(result["refused"])
+        (journal / "committed").unlink()
+        with mock.patch.object(m, "_discard_journal", side_effect=OSError(5, "I/O error")):
+            self.assertTrue(m.recover(self.bundle)["refused"])
+        shutil.rmtree(journal)
+        with mock.patch.object(m, "_clear_tombstone", side_effect=OSError(5, "I/O error")):
+            self.assertTrue(m.recover(self.bundle)["refused"])
+
+    def test_c8_list_status_does_not_crash(self):
+        (self.bundle / "concepts" / "s.md").write_text(
+            '---\ntype: Concept\ntitle: s\nstatus: [active]\ntimestamp: "2026-01-01T00:00:00Z"\n'
+            'author: Grok Bot: X\n---\n')
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertNotIn("error", report)
 
 
 if __name__ == "__main__":
