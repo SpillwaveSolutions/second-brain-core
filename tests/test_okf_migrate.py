@@ -1844,22 +1844,18 @@ class TestCouncilRound10Bundle(unittest.TestCase):
         return [self.legacy.format(t=t) for t in "ab"]
 
     def test_f1_rewrite_that_breaks_recall_is_rolled_back(self):
-        real = m._recall_probe
-        calls = []
-
-        def probe(bundle, concepts=None):
-            calls.append(1)
-            return None if len(calls) == 1 else "TypeError: broken by the rewrite"
-        with mock.patch.object(m, "_recall_probe", probe):
+        with mock.patch.object(m, "_recall_probe", return_value=None), \
+                mock.patch.object(m, "_recall_failure", return_value=("TypeError: broken", None)):
             report = m.run(self.bundle, apply=True, now=NOW)
         self.assertTrue(report["retrieval_check"]["recall_broken_by_rewrite"])
         self.assertTrue(report["rollback"])
         self.assertEqual([f.read_text() for f in self.files], self.originals())
         self.assertFalse((self.bundle / m.JOURNAL).exists())
-        self.assertIs(real, m._recall_probe)
 
     def test_f1_recall_that_already_failed_does_not_roll_back(self):
-        with mock.patch.object(m, "_recall_probe", return_value="FrontmatterError: legacy"):
+        with mock.patch.object(m, "_recall_probe", return_value="FrontmatterError: legacy"), \
+                mock.patch.object(m, "_recall_failure",
+                                  return_value=("FrontmatterError: legacy", "/concepts/untouched.md")):
             report = m.run(self.bundle, apply=True, now=NOW)
         self.assertTrue(report["applied"])
         self.assertFalse(report["retrieval_check"]["recall_ready"])
@@ -1888,6 +1884,77 @@ class TestCouncilRound10Bundle(unittest.TestCase):
         self.assertEqual(result["restored"], [])
         self.assertTrue(all("symbolic link" in r["reason"] for r in result["refused"]))
         self.assertTrue((self.bundle / m.JOURNAL).exists())
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound11Bundle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.bundle = self.tmp / "knowledge"
+        (self.bundle / "concepts").mkdir(parents=True)
+        (self.bundle / "index.md").write_text("# B\n")
+        self.legacy = '---\ntype: Concept\ntitle: {t}\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: Grok Bot: X\n---\n\n# x\n'
+        self.files = []
+        for name in ("a.md", "b.md"):
+            f = self.bundle / "concepts" / name
+            f.write_text(self.legacy.format(t=name[0]))
+            self.files.append(f)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def interrupted(self):
+        def die(path, when):
+            if when == "after" and path == self.files[1]:
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            m.run(self.bundle, apply=True, now=NOW, fault=die)
+
+    def test_b1_missing_progress_never_drops_an_edited_files_backup(self):
+        self.interrupted()
+        (self.bundle / m.JOURNAL / "progress").unlink()
+        self.files[0].write_text(self.files[0].read_text() + "edited\n")
+        result = m.recover(self.bundle)
+        self.assertEqual([r["path"] for r in result["refused"]], ["/concepts/a.md"])
+        self.assertTrue((self.bundle / m.JOURNAL / "files" / "0.orig").exists())
+        self.assertEqual(self.files[1].read_text(), self.legacy.format(t="b"))
+
+    def test_b1_empty_progress_exists_before_the_manifest(self):
+        seen = {}
+        real = m.os.replace
+
+        def spy(a, b):
+            if Path(b).name == "manifest.json":
+                seen["progress"] = (Path(b).parent / "progress").exists()
+            return real(a, b)
+        with mock.patch.object(m.os, "replace", spy):
+            m.run(self.bundle, apply=True, now=NOW)
+        self.assertTrue(seen["progress"])
+
+    def test_m1_failure_on_a_written_file_rolls_back_even_if_recall_already_failed(self):
+        with mock.patch.object(m, "_recall_probe", return_value="FrontmatterError: legacy"), \
+                mock.patch.object(m, "_recall_failure", return_value=("FrontmatterError: x", "/concepts/a.md")):
+            report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertTrue(report["rollback"])
+        self.assertEqual([f.read_text() for f in self.files], [self.legacy.format(t=t) for t in "ab"])
+
+    def test_m1_failure_that_names_no_file_rolls_back(self):
+        with mock.patch.object(m, "_recall_probe", return_value="FrontmatterError: legacy"), \
+                mock.patch.object(m, "_recall_failure", return_value=("TypeError: x", None)):
+            report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertTrue(report["rollback"])
+
+    def test_m1_recall_failure_names_the_file(self):
+        for f in self.files:
+            f.unlink()
+        (self.bundle / "concepts" / "bad.md").write_text("---\ntype: Concept\ntitle: a: b: c\n---\n")
+        error, rel = m._recall_failure(self.bundle)
+        self.assertTrue(error.startswith("FrontmatterError"))
+        self.assertEqual(rel, "/concepts/bad.md")
+
+    def test_m5_index_title_zero(self):
+        out = m.migrate_text("/c/index.md", "---\ntype: Index\ntitle: 0\n---\n\nbody\n", ctx())[0]
+        self.assertTrue(out.startswith("# 0\n"))
 
 
 if __name__ == "__main__":
