@@ -10,6 +10,16 @@
   `rank` and the signals used. Shared module `scripts/okf_rank.py`. It is
   promoted to the default only after the retrieval lab measures a gain on
   the #315 KPIs.
+- Tech Council round 10 on 445e6f2 (#363). A rewrite that breaks a real
+  recall which worked before now rolls back (`recall_broken_by_rewrite`);
+  the probe also runs the trust tier for every concept. `sbc_common.py
+  write` keeps a legacy `verified` value (true, or a note) under
+  `x-sbc-legacy` instead of dropping it. `pack --root` accepts a number
+  title. `recover` checks every file when the progress record is missing,
+  restoring only bytes the run wrote, and never writes through a folder
+  that became a symbolic link. Held: a log line indented with a non-ASCII
+  space after an entry. Line-path comments keep trailing spaces, and a log
+  titled `0` gets the heading `# 0`.
 - Tech Council round 9 on 8e12964 (#363). `recall_ready` now also runs
   the real recall and reports `recall_error` when it raises, and recall no
   longer crashes on a list-valued `status`. `sbc_common.py verify` refuses
