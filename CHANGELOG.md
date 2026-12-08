@@ -25,6 +25,18 @@
   `rank` and the signals used. Shared module `scripts/okf_rank.py`. It is
   promoted to the default only after the retrieval lab measures a gain on
   the #315 KPIs.
+- Tech Council round 2 on c7c69dd (#363). `--writer brain` is removed:
+  brain.py left newlines and plain spellings unquoted, so no path could
+  prove what it was given; the default mode holds those records instead.
+  Index and log comments list the lines the step made up (`_added`), and
+  values JSON cannot keep exactly are held. A log heading with no entry of
+  its date is held. Spelling paths are tuples (a key named `a.b` is not
+  `a` then `b`). Block-scalar header comments, line-read values YAML would
+  retype, hard links, symlinked directories and `generated: true` beside a
+  bad timestamp are held. The lock file is never unlinked while held,
+  journal directory entries are synced before the first replace, and
+  `recover` removes only the temp files the run could have made. The
+  test-generated sample pack is no longer committed.
 - Migration hardening from the Tech Council review of 7b06b7d (#363).
   Spelling checks run under `--writer brain` too, and the flag now holds
   lists whose boundaries it cannot prove. Held, never guessed: non-string

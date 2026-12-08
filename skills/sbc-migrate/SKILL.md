@@ -31,9 +31,7 @@ python3 "$M" plan --bundle BUNDLE --summary
 ```
 
 Add `.okf-migrate-reports/` to `.gitignore` if it is not there: reports list
-local paths. If the repo has `scripts/brain.py` (a Working Knowledge style
-brain), also plan with `--writer brain` and use whichever plan holds fewer
-files; say which you chose.
+local paths.
 
 ## 3. Ask
 
@@ -47,7 +45,7 @@ Show changed, held and the top hold reasons in three lines, then ask:
 ## 4. Apply
 
 ```bash
-python3 "$M" apply --bundle BUNDLE [--writer brain] > ".okf-migrate-reports/$STAMP-apply.json"
+python3 "$M" apply --bundle BUNDLE > ".okf-migrate-reports/$STAMP-apply.json"
 ```
 
 Exit 0 or 1 (1 = some files held) is success. Exit 3 means an error or a

@@ -127,7 +127,6 @@ def summarize(report: dict) -> dict:
         "by_step": {str(k): int(v) for k, v in by_step.items() if re.fullmatch(r"[a-z]+", str(k))},
         "categories": dict(sorted(cats.items())),
         "unmapped_authors": len(unmapped) if isinstance(unmapped, (dict, list)) else int(unmapped or 0),
-        "writer": "brain" if report.get("writer") == "brain" else "default",
         "retrieval_check": retrieval,
         "outcome": outcome,
         "error_kind": error_kind,
@@ -169,7 +168,6 @@ def draft(report: dict, repo: str = "") -> dict:
         f"fingerprint: {fp}",
         f"plugin: {name}",
         f"plugin_version: {version}",
-        f"writer: {s['writer']}",
         f"outcome: {s['outcome']}",
         f"error_kind: {s['error_kind'] or 'none'}",
         f"retrieval_check: {s['retrieval_check']}",
@@ -235,7 +233,7 @@ def file_ticket(report: dict, repo: str, yes: bool) -> dict:
     if existing:
         s = d["summary"]
         comment = (f"Seen again: `{s['outcome']}`, {s['held']} of {s['files']} files held, "
-                   f"writer `{s['writer']}`, retrieval check `{s['retrieval_check']}`.")
+                   f"retrieval check `{s['retrieval_check']}`.")
         if not yes:
             return {"action": "would-comment", "url": existing.get("html_url"), "comment": comment}
         made = _gh([f"repos/{d['repo']}/issues/{existing['number']}/comments"], {"body": comment})
@@ -248,7 +246,7 @@ def file_ticket(report: dict, repo: str, yes: bool) -> dict:
 
 
 def triage(repo: str) -> dict:
-    cats, outcomes, versions, writers = Counter(), Counter(), Counter(), Counter()
+    cats, outcomes, versions = Counter(), Counter(), Counter()
     tickets = []
     for t in _open_tickets(repo):
         block = parse_block(t.get("body") or "")
@@ -259,11 +257,10 @@ def triage(repo: str) -> dict:
             cats[k] += repeats
         outcomes[block.get("outcome", "?")] += repeats
         versions[block.get("plugin_version", "?")] += repeats
-        writers[block.get("writer", "?")] += repeats
         tickets.append({"number": t.get("number"), "title": t.get("title"), "reports": repeats,
                         "fingerprint": block.get("fingerprint")})
     return {"repo": repo, "tickets": tickets, "categories": dict(cats.most_common()),
-            "outcomes": dict(outcomes), "plugin_versions": dict(versions), "writers": dict(writers)}
+            "outcomes": dict(outcomes), "plugin_versions": dict(versions)}
 
 
 def main(argv=None) -> int:

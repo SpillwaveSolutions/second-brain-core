@@ -89,12 +89,6 @@ class TestQuickDetect(unittest.TestCase):
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout)
 
-    def test_report_names_the_writer(self):
-        bundle = make_bundle(self.tmp, 1)
-        r = subprocess.run([sys.executable, str(MIGRATE), "plan", "--writer", "brain", "--bundle", str(bundle)],
-                           capture_output=True, text=True)
-        self.assertEqual(json.loads(r.stdout)["writer"], "brain")
-
 
 @unittest.skipIf(yaml is None, "PyYAML is required")
 class TestStartupHook(unittest.TestCase):
@@ -162,7 +156,7 @@ class TestStartupHook(unittest.TestCase):
 def report(**kw):
     base = {
         "bundle": f"/home/{SECRET}/knowledge", "applied": False, "files": 10, "changed": 6, "held": 3,
-        "by_step": {"trust": 6, "yaml": 2}, "writer": "default",
+        "by_step": {"trust": 6, "yaml": 2},
         "unmapped_authors": {SECRET: 4}, "layout_accepted": [f"/{SECRET}.md"],
         "changes": [{"path": f"/notes/{SECRET}.md"}],
         "holds": [

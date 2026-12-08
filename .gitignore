@@ -10,3 +10,6 @@ knowledge/.index/
 .brain-sessions/
 .brain-worktrees/
 .brain-session.json
+
+# Written by the pack test (tests/test_sbc.py); not part of the fixture.
+sample-knowledge/packs/northstar-concept-pack.md

@@ -47,7 +47,7 @@ tickets, each with a one-line goal.
 
 | Category | What happened | What the user can do |
 |---|---|---|
-| ambiguous-writer-spelling | An old writer left a value that could mean two things (for example a title that YAML reads as a number). | Quote the value by hand, then run /sbc-migrate again. A WK-style repo can try `--writer brain`. |
+| ambiguous-writer-spelling | An old writer left a value that could mean two things (for example a title that YAML reads as a number). | Quote the value by hand, then run /sbc-migrate again. |
 | list-boundary | A list or field ends where the old line reader and YAML disagree. | Put each list item on its own `  - item` line. |
 | duplicate-key | The same key appears twice, so one value would be lost. | Keep the intended value and delete the other. |
 | missing-closing-fence | Frontmatter has no closing `---`. | Add the closing line. |
