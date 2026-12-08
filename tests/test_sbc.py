@@ -592,7 +592,10 @@ def test_pack_summary_exceeds_token_budget_fails_closed():
 
 def test_hooks_json_is_fail_closed_post_tool_use():
     data = json.loads(HOOKS_JSON.read_text(encoding="utf-8"))
-    assert "SessionStart" not in data.get("hooks", {}), data
+    # No SessionStart reminders, with one exception: the migration offer
+    # (#363), which is silent unless the bundle needs the OKF v0.3 migration.
+    start = [h.get("command", "") for e in data.get("hooks", {}).get("SessionStart", []) for h in e.get("hooks", [])]
+    assert all("sbc-hook-migrate-offer.sh" in c for c in start), start
     post = data["hooks"]["PostToolUse"]
     matchers = " ".join(entry.get("matcher", "") for entry in post)
     assert "apply_patch" in matchers

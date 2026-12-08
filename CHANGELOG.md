@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Startup migration offer and low-cost checkers (planning-board #363, Rick's
+  #342 rules). A `SessionStart` hook (Claude Code and Codex) runs
+  `okf_migrate.py detect --quick` and, only when the bundle still needs the
+  migration or a run was interrupted, adds one note offering `/sbc-migrate`.
+  It is silent otherwise; `SBC_MIGRATE_OFFER=0` or a dated
+  `.okf-migrate-snooze` file turns it off. The new `sbc-migrate` skill plans,
+  asks, applies, and starts a background checker: the `okf-migration-checker`
+  agent on Haiku in Claude Code, or `scripts/okf-migrate-check-codex.sh` on
+  `gpt-5.1-codex-mini` (`SBC_CODEX_CHECK_MODEL`) in Codex, read-only. The
+  checker explains each hold and, with the user's yes, files one ticket on
+  the plugin's repository through `scripts/okf_migrate_tickets.py`: counts
+  and category names only, never paths or note content, and a repeat of
+  the same failure adds a comment instead of a new ticket. `triage` adds up
+  open `okf-migration` tickets so maintainers can see which migrations
+  people attempt and where they fail. Reports now name the `writer`.
 - Derived-signal pack ranking, off by default (planning-board #370, AI-XF
   section 7.2). With `OKF_RANK=derived`, each hop's neighbors are ordered by
   trust tier, freshness (`stale_after`; an unparseable value is never

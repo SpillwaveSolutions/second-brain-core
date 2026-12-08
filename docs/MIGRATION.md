@@ -166,3 +166,48 @@ python3 scripts/sbc_common.py move --path /concepts/old.md --to /archive/old.md
 replacement and a `log.md` entry. `move` writes the concept at the new path
 and leaves a short deprecated tombstone at the old one. Packs follow
 `superseded_by` first, and recall skips deprecated concepts.
+
+## Startup offer and checkers
+
+A `SessionStart` hook (`scripts/sbc-hook-migrate-offer.sh`, registered for
+Claude Code and Codex) runs `okf_migrate.py detect --quick`, which stops at
+the first file that needs the migration. When the bundle needs it, or a
+journal shows an interrupted run, the hook adds one note to the session so
+the agent offers `/sbc-migrate`. It never migrates by itself and prints
+nothing otherwise. Turn it off with `SBC_MIGRATE_OFFER=0`, or snooze it by
+writing a `YYYY-MM-DD` date to `<bundle>/.okf-migrate-snooze`.
+
+After plan or apply, `/sbc-migrate` starts a low-cost checker in the
+background:
+
+| Host | Checker | Model |
+|---|---|---|
+| Claude Code | `agents/okf-migration-checker.md` | Haiku |
+| Codex | `scripts/okf-migrate-check-codex.sh check REPORT BUNDLE --background` (`codex exec`, read-only sandbox) | `SBC_CODEX_CHECK_MODEL`, default `gpt-5.1-codex-mini` |
+
+Both run the same prompt. The checker confirms the result (detect, validate,
+retrieval check), explains each hold category, and recommends a ticket or
+not. It never files one. With the user's yes, `/sbc-migrate` runs
+`okf_migrate_tickets.py file --report REPORT --yes`, which posts to this
+plugin's repository with the `okf-migration` label. A ticket carries counts
+and category names only: no paths, titles, author names, hold messages or
+note content. The same plugin, outcome and set of categories share a
+fingerprint, so a repeat adds a "seen again" comment instead of a new
+ticket. Maintainers run `okf_migrate_tickets.py triage --repo owner/name`
+(or the checker in triage mode) to add up open tickets by category.
+
+### Hold categories
+
+| Category | Meaning |
+|---|---|
+| `ambiguous-writer-spelling[:field]` | An old writer left a value with two readings. |
+| `list-boundary` | The old line reader and YAML disagree where a list or field ends. |
+| `duplicate-key[:field]` | A key appears twice; one value would be lost. |
+| `missing-closing-fence` | Frontmatter has no closing `---`. |
+| `unparsed-legacy-line`, `nested-list` | A line the old parser skipped or read differently. |
+| `verified-undated` | `verified: true` without a valid date. |
+| `index-extra-keys`, `index-no-title`, `log-extra-keys`, `log-non-date-heading` | Index or log metadata with no place in the v0.3 body. |
+| `legacy-key-conflict` | `x-sbc-legacy` already holds a different value. |
+| `readback-mismatch`, `legacy-value-lost`, `empty-key-lost`, `body-lines-change` | The rewrite could not be proven lossless (a migration bug). |
+| `core-string-field`, `invalid-yaml`, `unicode`, `unreadable-file` | The file cannot be read as written. |
+| `other` | No known category; always worth a ticket. |
