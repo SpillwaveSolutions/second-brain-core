@@ -78,6 +78,36 @@ class Writers(unittest.TestCase):
         r = cli("pack", "--bundle", str(self.bundle), "--root", "2026")
         self.assertNotIn("Traceback", r.stderr)
 
+    def test_verify_refuses_null_keys_and_outside_paths(self):
+        """Tech Council round 11 M3, M4."""
+        dest = self.bundle / "concepts" / "a.md"
+        dest.write_text("---\ntype: Concept\ntitle: A\nowner: null\n---\n\n# A\n")
+        before = dest.read_text()
+        r = cli("verify", "--bundle", str(self.bundle), "--path", "/concepts/a.md")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("null keys", r.stdout)
+        self.assertEqual(dest.read_text(), before)
+        outside = self.bundle.parent / "outside.md"
+        outside.write_text("---\ntype: Concept\ntitle: O\n---\n")
+        r = cli("verify", "--bundle", str(self.bundle), "--path", "/../outside.md")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("outside the bundle", r.stdout)
+
+    def test_write_keeps_legacy_provenance_and_refuses_conflicts(self):
+        """Tech Council round 11 L1, L2, L5."""
+        dest = self.bundle / "concepts" / "a.md"
+        dest.write_text("---\ntype: Concept\ntitle: A\nverified: true\nauthor: someone\n"
+                        'timestamp: "2026-01-01T00:00:00Z"\n---\n\n# A\n')
+        meta = self.write()
+        self.assertEqual(meta["x-sbc-legacy"], {"verified": True, "author": "someone",
+                                                "timestamp": "2026-01-01T00:00:00Z"})
+        dest.write_text("---\ntype: Concept\ntitle: A\nverified: true\nx-sbc-legacy:\n  verified: 1\n---\n\n# A\n")
+        r = cli("write", "--bundle", str(self.bundle), "--type", "Concept", "--title", "A", "--slug", "a",
+                "--body", "# A\n", "--no-event")
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertIn("holds differently", r.stdout)
+
     def test_index_and_log_have_no_frontmatter(self):
         self.assertTrue((self.bundle / "concepts" / "index.md").read_text().startswith("# Concepts\n"))
         log = (self.bundle / "log.md").read_text()
@@ -125,7 +155,7 @@ class Writers(unittest.TestCase):
         self.write()
         r = cli("verify", "--bundle", str(self.bundle), "--path", "/concepts/a.md", "--by", "human:rick")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("only the human session", r.stdout)
+        self.assertIn("is not it", r.stdout)
         meta = parse_frontmatter((self.bundle / "concepts" / "a.md").read_text())[0]
         self.assertNotIn("verified", meta)
 

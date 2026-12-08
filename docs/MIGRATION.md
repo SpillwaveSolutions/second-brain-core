@@ -22,9 +22,11 @@ python3 scripts/okf_migrate.py recover --bundle knowledge  # only after an inter
    the file's permission bits.
 3. The real Core readers then run over the whole bundle and the result is
    compared with what the legacy reader saw (`retrieval_check`). The real
-   recall also runs. If it worked before the rewrite and fails after, the
-   run rolls back (`recall_broken_by_rewrite`); if it already failed, the
-   run goes on and reports `recall_ready: false` with `recall_error`.
+   recall also runs. The run rolls back (`recall_broken_by_rewrite`) when
+   recall worked before the rewrite and fails after, or when it now fails
+   on a file this run wrote or for a reason that names no file. A failure
+   on a file the run left alone (a held legacy file) does not roll back;
+   the report says `recall_ready: false` with `recall_error`.
 4. On any error, or any retrieval difference, every file is restored from
    the journal and the report carries `rollback`. On success a `committed`
    marker is published by rename, every touched directory is synced, and the

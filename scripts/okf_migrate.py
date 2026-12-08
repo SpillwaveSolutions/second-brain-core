@@ -418,7 +418,7 @@ def step_index(meta: dict, body: str) -> tuple[str, list[str]]:
     description = meta.get("description")
     body = body.lstrip("\r\n")
     if not _heading(body):
-        if not title:
+        if title is None or title == "":  # title 0 is a title (round 11 M5)
             raise Held("index has no heading and no title")
         body = f"# {_heading_text(title)}\n\n{body}"
         added.append(f"# {_heading_text(title)}")
@@ -1121,6 +1121,9 @@ def _journal_fill(bundle: Path, journal: Path, plans: list) -> Path:
         _write_private(journal / "files" / f"{n}.orig", old)
         entries.append({"n": n, "path": rel, "mode": mode, "old": _sha(old), "new": _sha(new)})
     _fsync_dir(journal / "files")
+    # An empty progress record exists before the manifest does, so a missing one
+    # later can only mean it was removed by hand (round 11 B1).
+    _write_private(journal / "progress", b"")
     staged = journal / "manifest.json.tmp"
     _write_private(staged, json.dumps({"pid": os.getpid(), "files": entries}, indent=1).encode("utf-8"))
     os.replace(staged, journal / "manifest.json")
@@ -1238,7 +1241,8 @@ def recover(bundle: Path) -> dict:
                 {"path": JOURNAL, "reason": f"cleanup failed: {exc}"}]}
         return {"journal": True, "committed": True, "restored": [], "refused": []}
     if not manifest.exists():
-        if (journal / "progress").exists():
+        progress_file = journal / "progress"
+        if progress_file.exists() and progress_file.read_bytes().strip():
             # Files were replaced but the manifest is gone: keep everything (L2).
             return {"journal": True, "restored": [], "refused": [
                 {"path": JOURNAL, "reason": "progress recorded but the manifest is missing"}]}
@@ -1256,8 +1260,9 @@ def recover(bundle: Path) -> dict:
         started = {int(x) for x in progress.read_text(encoding="utf-8").split() if x.isdigit()}
     guessing = not progress.exists()
     if guessing:
-        # No replace has happened yet, or progress was removed by hand. Check
-        # every file: only bytes the run wrote are ever restored (F7).
+        # Progress was removed by hand. Check every file: only bytes the run
+        # wrote are restored, and a file holding neither old nor new bytes is
+        # refused, so its backup is kept (F7, round 11 B1).
         started = {e["n"] for e in data["files"]}
     restored, refused, parents = [], [], set()
     for entry in data["files"]:
@@ -1277,8 +1282,6 @@ def recover(bundle: Path) -> dict:
         if current is not None and _sha(current) == entry["old"]:
             continue
         if current is None or _sha(current) != entry["new"]:
-            if guessing:
-                continue  # never started, as far as anything shows
             # Edited after the migration wrote it, or removed. Never clobber that.
             refused.append({"path": entry["path"], "reason": "changed since the migration wrote it"})
             continue
@@ -1300,6 +1303,8 @@ def recover(bundle: Path) -> dict:
     for entry in data["files"]:
         path = bundle / entry["path"].lstrip("/")
         base = _tmp_name(path, data.get("pid", -1))
+        if _symlinked_parent(bundle, path):
+            continue  # never reach through a folder that became a link (M2)
         try:
             candidates = [path.with_name(base), *path.parent.glob(glob.escape(base[:-4]) + "-*.tmp")]
         except OSError:
@@ -1419,8 +1424,11 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
                 fault(path, "after")
         after = retrieval_view(bundle, legacy=False)
         check = compare_views(before, after, held_paths, repaired)
-        if after.get("recall_error") and not recall_before:
-            # The rewrite broke a recall that worked: roll back (F1).
+        changed_paths = {r["path"] for r in changed}
+        untouched = after.get("recall_path") and after["recall_path"] not in changed_paths
+        if after.get("recall_error") and (not recall_before or not untouched):
+            # The rewrite broke recall: it worked before, or it now fails on a
+            # file this run wrote or for a reason that names no file (F1, M1).
             check["ok"] = False
             check["recall_broken_by_rewrite"] = True
     except Exception as exc:  # roll back on any failure, then report it
@@ -1483,22 +1491,36 @@ def retrieval_view(bundle: Path, *, legacy: bool) -> dict:
             "current": meta.get("status") not in ("superseded", "rejected"),  # a list never crashes (C8)
             "pack": sbc.pack_paths(rel, concepts, 1, 10**6),
         }
-    recall_error = None
+    recall_error = recall_path = None
     if not legacy:
-        recall_error = _recall_probe(bundle, concepts)
-    return {"concepts": view, "errors": errors, "recall_error": recall_error}
+        recall_error, recall_path = _recall_failure(bundle, concepts)
+    return {"concepts": view, "errors": errors, "recall_error": recall_error, "recall_path": recall_path}
 
 
 def _recall_probe(bundle: Path, concepts: dict | None = None) -> str | None:
     """Run the real recall, and the trust tier it reports, over the bundle (B1, F4)."""
+    return _recall_failure(bundle, concepts)[0]
+
+
+def _recall_failure(bundle: Path, concepts: dict | None = None) -> tuple[str | None, str | None]:
+    """(error, bundle path of the file recall could not read, if it names one)."""
     try:
         import sbc_recall  # the real recall path, not a model of it
         sbc_recall.recall(bundle.resolve(), "okf-migrate-probe", "probes")
         for c in (concepts or {}).values():
             sbc.trust_tier(c["meta"])
+    except sbc.FrontmatterError as exc:
+        found = re.match(r"^(/.+?\.md): ", str(exc))
+        rel = None
+        if found:
+            try:
+                rel = "/" + Path(found.group(1)).relative_to(bundle.resolve()).as_posix()
+            except ValueError:
+                rel = None
+        return f"FrontmatterError: {str(exc)[:100]}", rel
     except Exception as exc:  # noqa: BLE001
-        return f"{type(exc).__name__}: {str(exc)[:100]}"
-    return None
+        return f"{type(exc).__name__}: {str(exc)[:100]}", None
+    return None, None
 
 
 def compare_views(before: dict, after: dict, held: set, repaired: dict) -> dict:
