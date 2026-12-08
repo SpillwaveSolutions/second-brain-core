@@ -291,7 +291,7 @@ class TestLegacySimulation(unittest.TestCase):
             again, _ = m.migrate_text(f"/concepts/c{i}.md", new, ctx(writer="brain"))
             self.assertEqual(again, new, f"record {i} is not idempotent")
         print(f"\nsimulation: {migrated} migrated, {held} held", file=sys.stderr)
-        self.assertGreater(migrated, 100)
+        self.assertGreater(migrated, 30)  # most random records carry multi-item lists, held since H6
 
 
 @unittest.skipIf(m is None, "PyYAML is required")
@@ -450,8 +450,10 @@ class TestCodexFindings(unittest.TestCase):
                 "tags:\n  - 1.50\n  - no\nverified: true\n---\n")
         with self.assertRaisesRegex(m.Held, "spelling would be lost: title, tags"):
             self.migrate(text)  # Codex 2026-12-07: never rewrite 007 as 7 by default
-        _, _, meta = self.migrate(text, writer="brain")
-        self.assertEqual((meta["title"], meta["tags"]), ("007", ["1.50", "no"]))
+        with self.assertRaisesRegex(m.Held, "where the tags list items end"):
+            self.migrate(text, writer="brain")  # Tech Council H6: "1.50" may have held "\n  - no"
+        _, _, meta = self.migrate(text.replace("  - no\n", ""), writer="brain")
+        self.assertEqual((meta["title"], meta["tags"]), ("007", ["1.50"]))
         self.assertEqual(meta[m.LEGACY_KEY]["verified"], True)
 
     # Codex re-review 2026-12-07 (issuecomment-7497982663), findings 1 and 4.
@@ -705,6 +707,159 @@ class TestApplySafety(unittest.TestCase):
         out = subprocess.run([sys.executable, str(SCRIPT), "apply", "--bundle", str(self.bundle)],
                              capture_output=True, text=True)
         self.assertEqual(out.returncode, 1, out.stdout)
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound1(unittest.TestCase):
+    """Tech Council review of SBC#22 at 7b06b7d: one test per confirmed repro."""
+
+    def migrate(self, text, rel="/concepts/a.md", **kw):
+        new, rec = m.migrate_text(rel, text, ctx(**kw))
+        return new, rec
+
+    BASE = '---\ntype: Article\ntitle: T\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: x/y\n'
+
+    def test_b1_brain_does_not_retype_unrestored_paths(self):
+        with self.assertRaisesRegex(m.Held, "spelling would be lost: aliases"):
+            self.migrate(self.BASE + "aliases:\n  - 007\n---\n", writer="brain")
+        with self.assertRaisesRegex(m.Held, "spelling would be lost: verified"):
+            self.migrate(self.BASE + "verified: yes\n---\n", writer="brain")
+
+    def test_b1_line_reader_flow_values_are_held(self):
+        text = '---\ntype: Article\ntitle: a: b\ntags: [true, {x: "y"}]\n---\n'
+        with self.assertRaisesRegex(m.Held, "flow collection"):
+            self.migrate(text)
+
+    def test_b2_verified_mapping_needs_actor_and_date(self):
+        for event in ("{by: x/y, at: pending}", "{by: someone, at: 2026-01-01}", "{at: 2026-01-01}"):
+            with self.assertRaises(m.Held, msg=event):
+                self.migrate(f"---\ntype: Article\ntitle: T\nverified: {event}\n---\n")
+        new, _ = self.migrate('---\ntype: Article\ntitle: T\nverified: {by: x/y, at: "2026-01-01"}\n---\n')
+        self.assertEqual(m.strict_read(m.split_frontmatter(new)[0])["verified"], [{"by": "x/y", "at": "2026-01-01"}])
+
+    def test_b3_comments_are_never_dropped(self):
+        outs = set()
+        for c in ("# first", "# second"):
+            text = f"---\ntype: Index\ntitle: c {c}\n---\n\n# c\n"
+            with self.assertRaisesRegex(m.Held, "comments"):
+                self.migrate(text, rel="/c/index.md")
+            line = f"---\ntype: Article\ntitle: a: b\n{c}\nauthor: x/y\n---\n"
+            new, _ = self.migrate(line)
+            outs.add(new)
+        self.assertEqual(len(outs), 2)
+
+    def test_b4_non_string_keys_are_held(self):
+        with self.assertRaisesRegex(m.Held, "not a plain string"):
+            self.migrate("---\ntype: Article\ntitle: T\nyes: a\ntrue: b\n---\n")
+
+    def test_h3_anchors_are_held_not_looped(self):
+        with self.assertRaisesRegex(m.Held, "anchors"):
+            self.migrate("---\ntype: Article\ntitle: T\nextra: &item [*item]\n---\n")
+
+    def test_h5_added_index_line_that_already_exists_is_held(self):
+        text = "---\ntype: Index\ntitle: c\ndescription: Alpha\n---\n\n# c\n\n- x\n\nAlpha\n"
+        new, _ = self.migrate(text, rel="/c/index.md")  # Alpha is already a body line: not added
+        self.assertEqual(new.count("\nAlpha\n"), 1)
+        text = "---\ntype: Index\ntitle: c\n---\n\nintro\n\n# c\n"
+        with self.assertRaisesRegex(m.Held, "already appears"):
+            self.migrate(text, rel="/c/index.md")
+
+    def test_h6_brain_holds_unprovable_list_boundaries(self):
+        text = self.BASE.replace('title: T', 'title: "T"') + "tags:\n  - a\n  - b\n---\n"
+        with self.assertRaisesRegex(m.Held, "where the tags list items end"):
+            self.migrate(text, writer="brain")
+        quoted = self.BASE + 'tags:\n  - "a"\n  - b\n---\n'
+        new, _ = self.migrate(quoted, writer="brain")  # the quoted item cannot hide a newline
+        self.assertEqual(m.strict_read(m.split_frontmatter(new)[0])["tags"], ["a", "b"])
+
+    def test_m2_trust_shapes(self):
+        with self.assertRaises(m.Held):
+            self.migrate('---\ntype: Article\ntitle: T\ngenerated: "true"\nverified: true\n---\n')
+        new, rec = self.migrate('---\ntype: Article\ntitle: T\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: 42\n---\n')
+        self.assertNotIn("generated", m.strict_read(m.split_frontmatter(new)[0]))
+        self.assertFalse(m._valid_moment("20260101"))
+        self.assertTrue(m._valid_moment("2026-01-01T00:00:00Z"))
+
+    def test_m3_impossible_log_dates_are_held(self):
+        with self.assertRaisesRegex(m.Held, "not a real date"):
+            self.migrate("---\ntype: Log\ntitle: Log\n---\n# Log\n\n## 2026-02-30\n\n- a\n", rel="/log.md")
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound1Bundle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.bundle = self.tmp / "knowledge"
+        (self.bundle / "concepts").mkdir(parents=True)
+        (self.bundle / "index.md").write_text("# B\n")
+        self.legacy = '---\ntype: Concept\ntitle: x\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: Grok Bot: X\n---\n\n# x\n'
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_h1_symlinks_are_held(self):
+        real = self.bundle / "concepts" / "real.md"
+        real.write_text(self.legacy)
+        (self.bundle / "concepts" / "link.md").symlink_to(real)
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertEqual([(h["path"], "symbolic link" in h["reason"]) for h in report["holds"]],
+                         [("/concepts/link.md", True)])
+        self.assertTrue((self.bundle / "concepts" / "link.md").is_symlink())
+
+    def test_h4_escaped_surrogates_are_held_not_crashing(self):
+        (self.bundle / "concepts" / "s.md").write_text('---\ntype: Concept\ntitle: "\\ud800"\nauthor: a: b\n---\n')
+        report = m.run(self.bundle, apply=False, now=NOW)
+        self.assertEqual(report["held"], 1)
+
+    def test_m1_bom_files_are_held(self):
+        (self.bundle / "concepts" / "bom.md").write_bytes(b"\xef\xbb\xbf" + self.legacy.encode())
+        report = m.run(self.bundle, apply=False, now=NOW)
+        self.assertIn("byte order mark", report["holds"][0]["reason"])
+
+    def test_m4_journal_error_leaves_no_journal(self):
+        (self.bundle / "concepts" / "x.md").write_text(self.legacy)
+        original = m._write_private
+
+        def fail(path, data):
+            raise OSError("disk full")
+        m._write_private = fail
+        try:
+            report = m.run(self.bundle, apply=True, now=NOW)
+        finally:
+            m._write_private = original
+        self.assertIn("could not write the journal", report["error"])
+        self.assertFalse((self.bundle / m.JOURNAL).exists())
+        self.assertEqual((self.bundle / "concepts" / "x.md").read_text(), self.legacy)
+
+    def test_l2_progress_without_manifest_keeps_the_journal(self):
+        (self.bundle / m.JOURNAL).mkdir()
+        (self.bundle / m.JOURNAL / "progress").write_text("0\n")
+        result = m.recover(self.bundle)
+        self.assertTrue(result["refused"])
+        self.assertTrue((self.bundle / m.JOURNAL).exists())
+
+    def test_l6_recover_only_removes_its_own_temp_files(self):
+        (self.bundle / m.JOURNAL).mkdir()
+        mine = self.bundle / ".okf-migrate-123-0123456789ab.tmp"
+        other = self.bundle / ".okf-migrate-notes.tmp"
+        mine.write_text("x")
+        other.write_text("y")
+        m.recover(self.bundle)
+        self.assertFalse(mine.exists())
+        self.assertTrue(other.exists())
+
+    def test_l7_detect_exit_matches_needs_migration(self):
+        (self.bundle / "concepts" / "held.md").write_text("---\ntype: Concept\ntitle: a\n")
+        out = subprocess.run([sys.executable, str(SCRIPT), "detect", "--bundle", str(self.bundle)],
+                             capture_output=True, text=True)
+        self.assertEqual((out.returncode, json.loads(out.stdout)["needs_migration"]), (0, False))
+
+    def test_h2_apply_and_recover_take_one_lock(self):
+        with m.bundle_lock(self.bundle):
+            out = subprocess.run([sys.executable, str(SCRIPT), "recover", "--bundle", str(self.bundle)],
+                                 capture_output=True, text=True)
+        self.assertEqual(out.returncode, 4)
+        self.assertIn("another migrate", out.stdout)
 
 
 if __name__ == "__main__":

@@ -521,9 +521,9 @@ def append_log(bundle: Path, line: str) -> None:
         return
     text = log.read_text(encoding="utf-8")
     heading = f"## {day}"
-    if heading + "\n" in text:
-        head, _, rest = text.partition(heading + "\n")
-        rest = rest.lstrip("\n")
+    found = re.search(rf"^{re.escape(heading)}[ \t]*$", text, re.M)  # a whole line, not a substring
+    if found:
+        head, rest = text[:found.start()], text[found.end():].lstrip("\r\n")
         text = f"{head}{heading}\n\n{entry}\n{rest}"
     else:
         match = re.search(r"^## \d{4}-\d{2}-\d{2}\s*$", text, re.M)
