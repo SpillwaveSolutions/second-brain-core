@@ -84,7 +84,10 @@ own reader.
   rewrite would fold it into one line. A bare number such as `42` stays a
   number: the old brain writer spelled the string "42" and the number 42
   the same way, but every old reader read it as a number, so the migration
-  keeps that reading. When YAML fails, the line parser the old readers fell
+  keeps that reading. A non-ASCII space at the edge of a value read by the
+  line reader is held, since that reader strips it. Blank lines and a body
+  of only line breaks are normalized (readers ignore them); a page with a
+  bare CR line break is held even if nothing else would change. When YAML fails, the line parser the old readers fell
   back to is used, which is how `author: Grok Bot: Articles` was read.
 
 ## Nothing is lost
