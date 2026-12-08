@@ -2,6 +2,175 @@
 
 ## Unreleased
 
+- Tech Council round 12 on 19ee351 (#363). `recover` checks every file in
+  the manifest, so an emptied or edited progress record can no longer skip
+  a restore and delete the backups; a file it cannot account for is refused
+  and the journal kept. `write` over invalid frontmatter keeps exit 2 and
+  the repair hint, refuses an `x-sbc-legacy` that is not a mapping, and
+  `verify` accepts `verified: null` again. A title of `0` shows in pack
+  summaries; `validate` still asks for the quoted spelling `"0"`, since old
+  readers read it as text. Round 13: `recover` survives a damaged progress
+  record and its refusal says how to clear an edit; a review time with an
+  offset is converted to UTC before a later edit is stamped after it.
+- Tech Council round 11 on e816d4d (#363). The journal writes an empty
+  progress record before its manifest, so `recover` can tell a run that
+  replaced nothing from one whose progress was removed by hand; in that
+  case a file holding neither old nor new bytes is refused and its backup
+  kept. A recall failure rolls back unless it names a file this run left
+  alone. `recover` never cleans temp files through a linked folder.
+  `verify` refuses null keys and paths outside the bundle. `write` keeps
+  legacy `verified`, `timestamp` and `author` under `x-sbc-legacy`, tells
+  `true` from `1`, and reports a conflict without a traceback. A title of
+  `0` is a title.
+- Tech Council round 10 on 445e6f2 (#363). A rewrite that breaks a real
+  recall which worked before now rolls back (`recall_broken_by_rewrite`);
+  the probe also runs the trust tier for every concept. `sbc_common.py
+  write` keeps a legacy `verified` value (true, or a note) under
+  `x-sbc-legacy` instead of dropping it. `pack --root` accepts a number
+  title. `recover` checks every file when the progress record is missing,
+  restoring only bytes the run wrote, and never writes through a folder
+  that became a symbolic link. Held: a log line indented with a non-ASCII
+  space after an entry. Line-path comments keep trailing spaces, and a log
+  titled `0` gets the heading `# 0`.
+- Tech Council round 9 on 8e12964 (#363). `recall_ready` now also runs
+  the real recall and reports `recall_error` when it raises, and recall no
+  longer crashes on a list-valued `status`. `sbc_common.py verify` refuses
+  to overwrite a legacy `verified` value (true, or a note) instead of
+  replacing it. `recover` keeps going after a read error, and never widens
+  a file mode the user tightened. Held, never guessed: an index
+  description that cannot be one body line, and a log line left of its
+  entry's content column (paragraphs, quotes). The legacy comment escapes
+  NEL and Unicode line separators. YAML comments keep trailing spaces, and
+  a number title becomes a heading.
+- Tech Council round 8 on 0770575 (#363). Held, never guessed: a
+  non-ASCII space (U+00A0, U+3000, U+2000 to U+200A) at the edge of a value
+  the line reader would strip, a log list item left of its entry's content
+  column (wide bullets, ordered items), and an index or log title that
+  cannot become a one-line heading. One failed restore no longer stops a
+  rollback: the rest are restored and the journal is kept for a retry.
+  Cleanup errors are reported on every `recover` path. A list-valued
+  `status` no longer crashes the retrieval check. Known and accepted: a
+  body of only line breaks, and blank log lines, are normalized away (no
+  reader sees them), and a page with a bare CR is held even when nothing
+  else would change.
+- Tech Council round 7 on 401e14c (#363). Held, never guessed: bare CR
+  line breaks anywhere in a file, frontmatter with vertical tab, form feed,
+  NEL or Unicode line separators, and a log bullet one space in (a sibling
+  of the entry above, not a child). A body of only spaces, tabs or U+00A0
+  is kept. A tombstone is deleted only after the bundle directory is
+  synced. A cleanup warning exits 3, so an unattended run is not mistaken
+  for success, and a cleanup error during `recover` is reported instead of
+  raised.
+- Tech Council round 6 on 4c34a34 (#363). Held, never guessed: logs with
+  CDATA, declarations, processing instructions or closing tags, log and
+  index pages with line breaks other than `\n` (CRLF, CR, Unicode
+  separators), unindented undated text after a log entry in any log, and a
+  second legacy comment on a log with no frontmatter. Body checks split on
+  `\n` only. A journal folder is only removed by the call that created it,
+  so a lost race never deletes another run's backups. Once the commit is
+  recorded, a later sync or cleanup failure reports `applied` with a
+  warning to run `recover`. `recover` restores first and cleans temp files
+  and the tombstone afterwards, so neither can block a rollback. File
+  browser litter (`.DS_Store`, `._*`) in a journal is ignored, and a folder
+  holding only `committed.tmp` is not taken for a journal.
+- Tech Council round 5 on dfd2612 (#363). Held, never guessed: logs with
+  HTML blocks or comments, an undated bullet after a dated log entry,
+  multi-line plain strings, and times that overflow when normalized (a
+  year-1 time no longer stops planning for the whole bundle). When the log
+  sort moves entries, the legacy comment lists where they came from, so
+  logs that differ only in order never give the same page. A journal or
+  tombstone holding anything this tool does not write is never deleted,
+  and the tombstone is checked before the journal is opened. A failed
+  `committed` write rolls back. `recover` skips a temp file it cannot read.
+- Tech Council round 4 on cd6d3e4 (#363). A finished run retires its
+  journal by renaming it to a tombstone before deleting it, so a cut
+  cleanup can never leave half the backups; `apply` and `recover` clear a
+  leftover tombstone. The `committed` marker is published by rename and
+  must read `ok`. `recover` syncs every restored file's directory before it
+  drops backups, retries included. Held, never guessed: list items the old
+  hand-written reader read as maps (`- urn:x`, `- todo:`), logs with code
+  fences, log entries before their first dated heading, and explicit YAML
+  tags. A headerless log records the headings it made up. Undated text that
+  opens a day stays at the top of that day. A bare timestamp read by the
+  line reader is no longer held. `#` lines inside block scalars are text,
+  not comments. Recall readiness uses the canonical reader and counts index
+  and log pages, and a bare `---` opens a block as it does in Core.
+- Tech Council round 3 on d7f4375 (#363). Held, never guessed: comments
+  on block-scalar headers in lists and tagged values (read from YAML
+  tokens), `~`, `Null` and `NULL` spellings, flow collections and list
+  booleans the line reader kept as text, quoted values YAML reads another
+  way, a frontmatter fence glued to a value, a repeated log heading, a log
+  entry under another date's heading, a `generated` flag that cannot become
+  a dated event, and an old CLI record when the yaml step is not selected.
+  Unchanged files must pass the canonical reader. Directory syncs raise on
+  error. `apply` writes a `committed` marker before it deletes backups, so
+  `recover` finishes an interrupted cleanup. `recover` deletes a temp file
+  only when its bytes match the run's new file, and a write steps aside
+  from a temp name it does not own.
+- Tech Council round 2 on c7c69dd (#363). `--writer brain` is removed:
+  brain.py left newlines and plain spellings unquoted, so no path could
+  prove what it was given; the default mode holds those records instead.
+  Index and log comments list the lines the step made up (`_added`), and
+  values JSON cannot keep exactly are held. A log heading with no entry of
+  its date is held. Spelling paths are tuples (a key named `a.b` is not
+  `a` then `b`). Block-scalar header comments, line-read values YAML would
+  retype, hard links, symlinked directories and `generated: true` beside a
+  bad timestamp are held. The lock file is never unlinked while held,
+  journal directory entries are synced before the first replace, and
+  `recover` removes only the temp files the run could have made. The
+  test-generated sample pack is no longer committed.
+- Migration hardening from the Tech Council review of 7b06b7d (#363).
+  Spelling checks run under `--writer brain` too, and the flag now holds
+  lists whose boundaries it cannot prove. Held, never guessed: non-string
+  and colliding keys, anchors and aliases, symlinks, BOM files, escaped
+  surrogates, flow values the line reader kept as text, comments on index
+  and log pages, duplicate added lines, impossible log dates, and trust
+  fields that are not dated `{by, at}` events. Every output passes the
+  canonical reader. A lock serialises `apply` and `recover`; `recover`
+  keeps a journal whose manifest is missing after progress and removes only
+  its own temp files; a journal write error leaves nothing behind; `detect`
+  exits 10 only when files would change. Dead layout code removed.
+  `append_log` matches the day heading as a whole line.
+- Migration hardening from Codex's re-review (planning-board #363,
+  issuecomment-7497982663). A plain value whose spelling the rewrite would
+  change (`007`, `0x1F`, `yes`) is held instead of retyped. Index and log
+  pages keep their whole original frontmatter in the legacy comment, so
+  distinct inputs never collapse. `--writer brain` no longer picks list
+  boundaries: a layout record with tags or links is held. A verified event
+  is never written without a valid date, and `--now` must be a valid time.
+  `apply` re-reads each file before replacing it and stops on an edit made
+  after planning; the journal is private (0700/0600), its manifest is
+  published by atomic rename, and `recover` restores only files the run
+  started, only from backups whose checksum matches, and clears a partial
+  journal. A no-change `apply` still reports recall readiness, and exits 1
+  when recall cannot read the bundle.
+- One-pass bundle migration to OKF v0.3 (planning-board #363, #364, #365):
+  `scripts/okf_migrate.py detect|plan|apply`. It repairs frontmatter,
+  strips subdirectory index frontmatter, dates `log.md`, and moves
+  provenance to `generated`/`verified`. Each file is checked for lossless
+  readback before it is written; anything doubtful is held, unchanged, in
+  the report. See `docs/MIGRATION.md`.
+- Migration hardening after review (#363): the writer's typed input decides
+  a legacy value. Old Core CLI records go through Core's verified repair
+  (`007` and `null` stay strings; a possible multi-line value is held);
+  `--writer brain` asserts the brain.py layout. Duplicate keys, explicit
+  nulls, `x-sbc-legacy` collisions and index/log metadata are held or kept,
+  never dropped. Only a boolean `verified: true` becomes an event, and an
+  invalid timestamp holds it. `apply` journals every original, keeps
+  permission bits, compares the real Core recall and pack readers before
+  and after (including `_archive/`), and rolls everything back on any error
+  or difference; `recover` finishes a killed run. Log entries with the same
+  date keep their order, so a rerun is byte-stable.
+- `write` moves `generated.at` past the newest review when content changes
+  in the same second, so an edit always makes earlier reviews stale.
+- Writers emit OKF v0.3 shapes (#364, #365). Folder `index.md` pages and
+  `log.md` carry no frontmatter; the log gets `## YYYY-MM-DD` headings,
+  newest first. `write` records `generated: {by, at}` instead of
+  `timestamp` and `author`, and keeps `generated.at` when the meaning is
+  unchanged, so a review stays current. New `verify` records a review; an
+  agent cannot record a `human:` event. Context packs and recall JSON
+  report the trust tier (unverified, machine-confirmed, human-reviewed).
+  sample-knowledge is migrated.
 - YAML-safe frontmatter (planning-board#363, OKF v0.3 section 4). Writers
   quote every value that a YAML parser would misread, such as
   `Grok Bot: X`, a leading dash, `yes`, or `0.2`. The rule lives in

@@ -22,10 +22,12 @@
       "type": "string"
     },
     "timestamp": {
-      "type": "string"
+      "type": "string",
+      "description": "Legacy (OKF v0.2). Writers use generated.at; okf_migrate.py moves it (#365)."
     },
     "author": {
-      "type": "string"
+      "type": "string",
+      "description": "Legacy (OKF v0.2). Writers use generated.by; okf_migrate.py moves it (#365)."
     },
     "tags": {
       "type": "array",
@@ -35,6 +37,40 @@
     },
     "links": {
       "type": "array"
+    },
+    "generated": {
+      "type": "object",
+      "description": "OKF v0.3 section 5.2: who produced this meaning and when. at moves only when the meaning changes.",
+      "required": [
+        "by"
+      ],
+      "properties": {
+        "by": {
+          "type": "string"
+        },
+        "at": {
+          "type": "string"
+        }
+      }
+    },
+    "verified": {
+      "type": "array",
+      "description": "OKF v0.3 section 5.2: review events. Only events at or after generated.at are current. Only a human session writes by: human:<id>.",
+      "items": {
+        "type": "object",
+        "required": [
+          "by",
+          "at"
+        ],
+        "properties": {
+          "by": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          }
+        }
+      }
     }
   }
 }

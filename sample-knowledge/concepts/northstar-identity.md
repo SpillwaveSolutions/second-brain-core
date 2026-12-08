@@ -2,14 +2,17 @@
 type: AgentIdentity
 title: Northstar Agent Identity
 status: active
-timestamp: 2026-08-15T21:00:00Z
-author: "Grok Bot: Second Brain Core"
 tags:
   - sample
   - northstar
 links:
   - target: /concepts/northstar-concept.md
     rel: related_to
+generated:
+  by: grok-bot/second-brain-core
+  at: "2026-08-15T21:00:00Z"
+x-sbc-legacy:
+  author: "Grok Bot: Second Brain Core"
 ---
 
 # Northstar Agent Identity
