@@ -93,6 +93,44 @@ class Writers(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("outside the bundle", r.stdout)
 
+    def test_round12_verify_accepts_verified_null(self):
+        """Tech Council round 12 F2: verified: null means no review yet."""
+        dest = self.bundle / "concepts" / "a.md"
+        dest.write_text("---\ntype: Concept\ntitle: A\nverified: null\n---\n\n# A\n")
+        r = cli("verify", "--bundle", str(self.bundle), "--path", "/concepts/a.md")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(parse_frontmatter(dest.read_text())[0]["verified"]), 1)
+
+    def test_round12_write_keeps_the_repair_hint(self):
+        """Tech Council round 12 F1: invalid frontmatter still exits 2 with the hint."""
+        dest = self.bundle / "concepts" / "a.md"
+        dest.write_text("---\ntype: Concept\ntitle: [A\n---\n\n# A\n")
+        before = dest.read_text()
+        r = cli("write", "--bundle", str(self.bundle), "--type", "Concept", "--title", "A", "--slug", "a",
+                "--body", "# A\n", "--no-event")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("repair-frontmatter", r.stdout + r.stderr)
+        self.assertEqual(dest.read_text(), before)
+
+    def test_round12_write_refuses_a_non_mapping_legacy_key(self):
+        """Tech Council round 12 F3: a scalar or list x-sbc-legacy is never lost."""
+        dest = self.bundle / "concepts" / "a.md"
+        for value in ("false", "true", "1", "[a, b]"):
+            dest.write_text(f"---\ntype: Concept\ntitle: A\nverified: true\nx-sbc-legacy: {value}\n---\n\n# A\n")
+            before = dest.read_text()
+            r = cli("write", "--bundle", str(self.bundle), "--type", "Concept", "--title", "A", "--slug", "a",
+                    "--body", "# A\n", "--no-event")
+            self.assertEqual(r.returncode, 1, value)
+            self.assertNotIn("Traceback", r.stderr)
+            self.assertIn("not a mapping", r.stdout)
+            self.assertEqual(dest.read_text(), before)
+
+    def test_round12_validate_accepts_title_zero(self):
+        """Tech Council round 12 F8."""
+        (self.bundle / "concepts" / "z.md").write_text("---\ntype: Concept\ntitle: 0\n---\n\n# 0\n")
+        r = cli("validate", "--bundle", str(self.bundle))
+        self.assertNotIn("missing title", r.stdout + r.stderr)
+
     def test_write_keeps_legacy_provenance_and_refuses_conflicts(self):
         """Tech Council round 11 L1, L2, L5."""
         dest = self.bundle / "concepts" / "a.md"

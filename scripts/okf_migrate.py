@@ -1236,10 +1236,11 @@ def _committed(journal: Path) -> bool:
     return marker.is_file() and not marker.is_symlink() and marker.read_bytes() == b"ok\n"
 
 
-def recover(bundle: Path) -> dict:
+def recover(bundle: Path, *, live_progress: bool = False) -> dict:
     """Restore every file a journaled run replaced. Safe to run twice.
 
-    Only files the run had started to replace are considered. A backup is
+    Every file in the manifest is checked; progress is only a hint, except
+    for the in-process rollback (``live_progress``), which wrote it. A backup is
     restored only if its checksum matches the manifest, and only over bytes
     the migration wrote; anything else is refused and the journal is kept.
     """
@@ -1280,15 +1281,15 @@ def recover(bundle: Path) -> dict:
     started = set()
     if progress.exists():
         started = {int(x) for x in progress.read_text(encoding="utf-8").split() if x.isdigit()}
-    guessing = not progress.exists()
-    if guessing:
-        # Progress was removed by hand. Check every file: only bytes the run
-        # wrote are restored, and a file holding neither old nor new bytes is
-        # refused, so its backup is kept (F7, round 11 B1).
-        started = {e["n"] for e in data["files"]}
+    # Every file is checked, whatever progress says: progress is only a hint,
+    # since it can be emptied or removed by hand. Bytes the run wrote are
+    # restored; a file holding neither old nor new bytes is refused, so the
+    # journal and its backup stay (F7, round 11 B1, round 12 B1).
     restored, refused, parents = [], [], set()
     for entry in data["files"]:
-        if entry["n"] not in started:
+        if live_progress and entry["n"] not in started:
+            # In-process rollback: this run wrote progress itself a moment ago,
+            # so a file it never reached belongs to whoever edited it.
             continue
         path = bundle / entry["path"].lstrip("/")
         if _symlinked_parent(bundle, path):
@@ -1305,7 +1306,9 @@ def recover(bundle: Path) -> dict:
             continue
         if current is None or _sha(current) != entry["new"]:
             # Edited after the migration wrote it, or removed. Never clobber that.
-            refused.append({"path": entry["path"], "reason": "changed since the migration wrote it"})
+            reason = ("changed since the migration wrote it" if entry["n"] in started
+                      else "changed, and progress does not say the run replaced it")
+            refused.append({"path": entry["path"], "reason": reason})
             continue
         backup = journal / "files" / f"{entry['n']}.orig"
         try:
@@ -1455,11 +1458,11 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
             check["recall_broken_by_rewrite"] = True
     except Exception as exc:  # roll back on any failure, then report it
         report["error"] = f"{type(exc).__name__}: {exc}"
-        report["rollback"] = recover(bundle)
+        report["rollback"] = recover(bundle, live_progress=True)
         return report
     report["retrieval_check"] = check
     if not check["ok"]:
-        report["rollback"] = recover(bundle)
+        report["rollback"] = recover(bundle, live_progress=True)
         return report
     # Publish "committed" before the backups go, so an interrupted cleanup
     # is finished by recover, never rolled back half way (O2).
@@ -1469,7 +1472,7 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         os.replace(journal / "committed.tmp", journal / "committed")
     except Exception as exc:  # no commit recorded: roll back, like any other failure (M-5)
         report["error"] = f"could not record the commit: {type(exc).__name__}: {exc}"
-        report["rollback"] = recover(bundle)
+        report["rollback"] = recover(bundle, live_progress=True)
         return report
     report["applied"] = True  # the commit is recorded; recover will only finish cleanup (C5)
     try:
