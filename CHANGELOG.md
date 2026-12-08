@@ -144,6 +144,16 @@
   started, only from backups whose checksum matches, and clears a partial
   journal. A no-change `apply` still reports recall readiness, and exits 1
   when recall cannot read the bundle.
+- Lifecycle words follow OKF v0.3 section 5.4 (planning-board #366).
+  `status` is `draft`, `stable` or `deprecated`; `write` defaults to
+  `stable` and keeps a richer word (for example `recorded`) under
+  `x-sbc-record`. New `retire` and `move` commands deprecate a concept with
+  `superseded_by`, a body link and a log entry; a move leaves a tombstone
+  at the old path. Packs follow `superseded_by`, recall skips deprecated
+  concepts. The migration's new `lifecycle` step maps every legacy word,
+  keeps it verbatim (`x-rkc-review` for research nodes), derives
+  `superseded_by` from a unique inbound `supersedes` edge, and retires
+  `truth_state: superseded`. Shared module `scripts/okf_lifecycle.py`.
 - Typed edges are mirrored as body links (planning-board #369, OKF v0.3
   section 6.1, AI-XF 6.1 and 6.4). `write --link REL:/path.md` and the new
   migration step `edges` write each in-bundle edge both in frontmatter

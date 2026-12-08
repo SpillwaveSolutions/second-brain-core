@@ -1,7 +1,7 @@
 ---
 type: ContextPack
 title: Northstar ContextPack
-status: active
+status: stable
 links:
   - target: /concepts/northstar-concept.md
     to: /concepts/northstar-concept.md
@@ -11,6 +11,7 @@ generated:
   at: "2026-08-14T00:00:00Z"
 x-sbc-legacy:
   author: "Grok Bot: Second Brain Core"
+x-sbc-record: active
 ---
 
 # Northstar ContextPack

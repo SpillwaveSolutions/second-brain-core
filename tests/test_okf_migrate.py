@@ -34,7 +34,8 @@ NOW = "2026-12-07T00:00:00Z"
 
 
 def ctx(**kw):
-    base = {"steps": set(m.STEPS), "actor_map": {}, "now": NOW, "unmapped": Counter(), "layout_accepted": []}
+    base = {"steps": set(m.STEPS), "actor_map": {}, "now": NOW, "unmapped": Counter(), "unmapped_status": Counter(),
+            "layout_accepted": []}
     base.update(kw)
     return base
 
@@ -100,6 +101,10 @@ def restore(new_meta: dict) -> dict:
     if "verified" in legacy:
         meta.pop("verified", None)
     meta.update(legacy)
+    for key in ("x-sbc-record", "x-rkc-review"):
+        # Undo the lifecycle step: the old status word was kept verbatim.
+        if key in meta and "status" not in legacy:
+            meta["status"] = meta.pop(key)
     if isinstance(meta.get("links"), list):
         # Undo the edges step: drop the transition key when it repeats target.
         meta["links"] = [
