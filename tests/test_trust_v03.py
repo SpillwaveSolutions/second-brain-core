@@ -64,6 +64,20 @@ class Writers(unittest.TestCase):
             self.assertIn("legacy value", json.loads(r.stdout)["error"])
             self.assertEqual(dest.read_text(), before)
 
+    def test_write_keeps_a_legacy_verified_value(self):
+        """Tech Council round 10 F2: write keeps true or a note under x-sbc-legacy."""
+        dest = self.bundle / "concepts" / "a.md"
+        dest.write_text('---\ntype: Concept\ntitle: A\nverified: "reviewed by Ann in March"\n---\n\n# A\n')
+        meta = self.write()
+        self.assertEqual(meta["x-sbc-legacy"]["verified"], "reviewed by Ann in March")
+        self.assertNotIn("verified", meta)
+
+    def test_pack_root_by_number_title(self):
+        """Tech Council round 10 F10: a number title never crashes pack --root."""
+        (self.bundle / "concepts" / "n.md").write_text("---\ntype: Concept\ntitle: 2026\n---\n\n# 2026\n")
+        r = cli("pack", "--bundle", str(self.bundle), "--root", "2026")
+        self.assertNotIn("Traceback", r.stderr)
+
     def test_index_and_log_have_no_frontmatter(self):
         self.assertTrue((self.bundle / "concepts" / "index.md").read_text().startswith("# Concepts\n"))
         log = (self.bundle / "log.md").read_text()
