@@ -277,7 +277,7 @@ def comment_lines(block: str) -> list[str]:
         if number in inside:
             continue
         rest = line[ends.get(number, 0):]
-        stripped = rest.strip()
+        stripped = rest.lstrip().rstrip("\r")  # trailing spaces are the author's (L1)
         if stripped.startswith("#"):
             found.append(stripped)
     return found
@@ -472,11 +472,11 @@ def step_index(meta: dict, body: str) -> tuple[str, list[str]]:
         if not title:
             raise Held("index has no heading and no title")
         body = f"# {_heading_text(title)}\n\n{body}"
-        added.append(f"# {title}")
-    if description and str(description) not in {ln.strip() for ln in body.splitlines()}:
+        added.append(f"# {_heading_text(title)}")
+    if description and _heading_text(description) not in {ln.strip() for ln in body.split("\n")}:
         head, _, rest = body.partition("\n")
-        body = f"{head}\n\n{description}\n{rest}"
-        added.append(str(description))
+        body = f"{head}\n\n{_heading_text(description)}\n{rest}"
+        added.append(_heading_text(description))
     return body, added, _leftover(meta, body)
 
 
@@ -512,9 +512,15 @@ def _runs(seq: list[int]) -> list[list[int]]:
 
 
 def _heading_text(title) -> str:
-    """A title that becomes a heading line must be one line of text (C3)."""
+    """Text that becomes one body line must be one line of text (C3, M2).
+
+    Numbers are written as YAML spelled them (L3); anything else that is
+    not a string, or holds a line break of any kind, is held.
+    """
+    if isinstance(title, (int, float)) and not isinstance(title, bool):
+        title = str(title)
     if not isinstance(title, str) or re.search("[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]", title):
-        raise Held("title cannot become a one-line heading")
+        raise Held("title or description cannot become a one-line body line")
     return title
 
 
@@ -578,8 +584,8 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
             # Undated text that opens a day stays at the top of that day (F3).
             entries.append((section_date, section_date + "~", [line]))
         elif entries:
-            item = re.match(r"^( *)(?:[-*+]|\d{1,9}[.)])(?:\s|$)", line)
-            if item and len(item.group(1)) < entry_col:
+            indent = len(line) - len(line.lstrip(" "))
+            if line.strip() and 0 < indent < entry_col:
                 # Left of the entry's content column: a sibling, not a child,
                 # and the sort would carry it with the wrong entry (M2, C2).
                 raise Held("log has undated text after a dated entry")
@@ -736,6 +742,8 @@ def _save(legacy: dict, key: str, value) -> None:
 def _legacy_comment(leftover: dict) -> str:
     """Index and log metadata with no place in the body, kept as an HTML comment."""
     data = json.dumps(leftover, sort_keys=True, ensure_ascii=False, default=str).replace("--", "-\\u002d")
+    for ch in ("\x85", "\u2028", "\u2029"):  # JSON leaves these raw; a reader splits on them (M2)
+        data = data.replace(ch, f"\\u{ord(ch):04x}")
     return f"<!-- {LEGACY_KEY}: {data} -->"
 
 
@@ -1321,7 +1329,11 @@ def recover(bundle: Path) -> dict:
             continue
         path = bundle / entry["path"].lstrip("/")
         parents.add(path.parent)
-        current = path.read_bytes() if path.exists() else None
+        try:
+            current = path.read_bytes() if path.exists() else None
+        except OSError as exc:  # keep going; the journal stays (M1)
+            refused.append({"path": entry["path"], "reason": f"cannot read: {type(exc).__name__}"})
+            continue
         if current is not None and _sha(current) == entry["old"]:
             continue
         if current is None or _sha(current) != entry["new"]:
@@ -1329,12 +1341,15 @@ def recover(bundle: Path) -> dict:
             refused.append({"path": entry["path"], "reason": "changed since the migration wrote it"})
             continue
         backup = journal / "files" / f"{entry['n']}.orig"
-        old = backup.read_bytes() if backup.exists() else None
+        try:
+            old = backup.read_bytes() if backup.exists() else None
+        except OSError:
+            old = None  # reported below as missing or damaged (M1)
         if old is None or _sha(old) != entry["old"]:
             refused.append({"path": entry["path"], "reason": "journal backup is missing or damaged"})
             continue
         try:
-            _write_atomic(path, old, entry["mode"])
+            _write_atomic(path, old, entry["mode"] & _mode(path))  # never widen (L2)
         except (OSError, Held) as exc:  # keep going; the journal stays for a retry (C5)
             refused.append({"path": entry["path"], "reason": f"restore failed: {type(exc).__name__}: {exc}"})
             continue
@@ -1561,7 +1576,14 @@ def retrieval_view(bundle: Path, *, legacy: bool) -> dict:
             "current": _legacy_current(meta) if legacy else is_current(meta),
             "pack": sbc.pack_paths(rel, concepts, 1, 10**6),
         }
-    return {"concepts": view, "errors": errors}
+    recall_error = None
+    if not legacy:
+        try:
+            import sbc_recall  # the real recall path, not a model of it (B1)
+            sbc_recall.recall(bundle.resolve(), "okf-migrate-probe", "probes")
+        except Exception as exc:  # noqa: BLE001
+            recall_error = f"{type(exc).__name__}: {str(exc)[:100]}"
+    return {"concepts": view, "errors": errors, "recall_error": recall_error}
 
 
 def compare_views(before: dict, after: dict, held: set, repaired: dict) -> dict:
@@ -1596,7 +1618,8 @@ def compare_views(before: dict, after: dict, held: set, repaired: dict) -> dict:
         "now_readable": now_readable[:50],
         "changed": diff[:50],
         "ok": not diff and not (set(unreadable) - held),
-        "recall_ready": not unreadable,
+        "recall_ready": not unreadable and not after.get("recall_error"),
+        "recall_error": after.get("recall_error"),
         "strict_unreadable": unreadable[:50],
     }
 
