@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Derived-signal pack ranking, off by default (planning-board #370, AI-XF
+  section 7.2). With `OKF_RANK=derived`, each hop's neighbors are ordered by
+  trust tier, freshness (`stale_after`; an unparseable value is never
+  fresh), inbound `supports`/`evidenced_by`, open `contradicts`, then
+  asserted `confidence`. The pack bound is unchanged. Pack JSON reports
+  `rank` and the signals used. Shared module `scripts/okf_rank.py`. It is
+  promoted to the default only after the retrieval lab measures a gain on
+  the #315 KPIs.
 - Tech Council round 12 on 19ee351 (#363). `recover` checks every file in
   the manifest, so an emptied or edited progress record can no longer skip
   a restore and delete the backups; a file it cannot account for is refused
