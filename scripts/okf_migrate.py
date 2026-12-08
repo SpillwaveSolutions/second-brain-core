@@ -258,7 +258,7 @@ def comment_lines(block: str) -> list[str]:
     try:
         tokens = list(yaml.scan(block))
     except yaml.YAMLError:
-        return [ln.strip() for ln in block.splitlines() if ln.lstrip().startswith("#")]
+        return [ln.lstrip().rstrip("\r") for ln in block.split("\n") if ln.lstrip().startswith("#")]  # F5
     # PyYAML drops comments while scanning. Find text after the last token
     # on each line that starts with " #" or a line that is only a comment.
     ends: dict[int, int] = {}
@@ -533,7 +533,10 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
             # Undated text that opens a day stays at the top of that day (F3).
             entries.append((section_date, section_date + "~", [line]))
         elif entries:
-            indent = len(line) - len(line.lstrip(" "))
+            lead = line[:len(line) - len(line.lstrip())]
+            if line.strip() and any(ch not in " \t" for ch in lead):
+                raise Held("log has undated text after a dated entry")  # U+00A0 indent (F3)
+            indent = len(lead.expandtabs(4))
             if line.strip() and 0 < indent < entry_col:
                 # Left of the entry's content column: a sibling, not a child,
                 # and the sort would carry it with the wrong entry (M2, C2).
@@ -556,7 +559,8 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
     if any(d not in entry_dates for d in heading_dates):
         raise Held("log has a dated heading with no entry of that date")
     if not title_line:
-        title_line = f"# {_heading_text(meta.get('title') or 'Log')}"
+        title = meta.get("title")
+        title_line = f"# {_heading_text('Log' if title in (None, '') else title)}"  # title: 0 (F9)
     added = [title_line] if title_line not in lines else []
     by_date: dict[str, list] = {}
     # Newest first. Python's sort is stable with reverse=True, so entries with
@@ -1166,6 +1170,15 @@ def _is_our_journal(path: Path) -> bool:
     return not names or bool(names & _CORE_NAMES)
 
 
+def _symlinked_parent(bundle: Path, path: Path) -> bool:
+    here = bundle
+    for part in path.relative_to(bundle).parts[:-1]:
+        here = here / part
+        if here.is_symlink():
+            return True
+    return False
+
+
 def _clear_tombstone(bundle: Path) -> None:
     """Delete a retired journal, and only one this tool could have made."""
     tomb = bundle / TOMBSTONE
@@ -1241,11 +1254,20 @@ def recover(bundle: Path) -> dict:
     started = set()
     if progress.exists():
         started = {int(x) for x in progress.read_text(encoding="utf-8").split() if x.isdigit()}
+    guessing = not progress.exists()
+    if guessing:
+        # No replace has happened yet, or progress was removed by hand. Check
+        # every file: only bytes the run wrote are ever restored (F7).
+        started = {e["n"] for e in data["files"]}
     restored, refused, parents = [], [], set()
     for entry in data["files"]:
         if entry["n"] not in started:
             continue
         path = bundle / entry["path"].lstrip("/")
+        if _symlinked_parent(bundle, path):
+            # A folder replaced by a link since the run: never write through it (F12).
+            refused.append({"path": entry["path"], "reason": "a parent folder is now a symbolic link"})
+            continue
         parents.add(path.parent)
         try:
             current = path.read_bytes() if path.exists() else None
@@ -1255,6 +1277,8 @@ def recover(bundle: Path) -> dict:
         if current is not None and _sha(current) == entry["old"]:
             continue
         if current is None or _sha(current) != entry["new"]:
+            if guessing:
+                continue  # never started, as far as anything shows
             # Edited after the migration wrote it, or removed. Never clobber that.
             refused.append({"path": entry["path"], "reason": "changed since the migration wrote it"})
             continue
@@ -1276,7 +1300,11 @@ def recover(bundle: Path) -> dict:
     for entry in data["files"]:
         path = bundle / entry["path"].lstrip("/")
         base = _tmp_name(path, data.get("pid", -1))
-        for tmp in [path.with_name(base), *path.parent.glob(glob.escape(base[:-4]) + "-*.tmp")]:
+        try:
+            candidates = [path.with_name(base), *path.parent.glob(glob.escape(base[:-4]) + "-*.tmp")]
+        except OSError:
+            continue  # F11: a folder we cannot list never blocks the rollback
+        for tmp in candidates:
             try:
                 ours = tmp.is_file() and not tmp.is_symlink() and _sha(tmp.read_bytes()) == entry["new"]
             except OSError:
@@ -1363,6 +1391,7 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
     held_paths = {h["path"] for h in held}
     repaired = {r["path"]: set(r.get("repaired") or []) for r in changed}
     before = retrieval_view(bundle, legacy=True)
+    recall_before = _recall_probe(bundle)  # a recall that already failed is not the rewrite's doing
     try:
         _clear_tombstone(bundle)  # outside the try below: its cleanup removes the journal (H-1)
     except (Held, OSError) as exc:
@@ -1390,6 +1419,10 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
                 fault(path, "after")
         after = retrieval_view(bundle, legacy=False)
         check = compare_views(before, after, held_paths, repaired)
+        if after.get("recall_error") and not recall_before:
+            # The rewrite broke a recall that worked: roll back (F1).
+            check["ok"] = False
+            check["recall_broken_by_rewrite"] = True
     except Exception as exc:  # roll back on any failure, then report it
         report["error"] = f"{type(exc).__name__}: {exc}"
         report["rollback"] = recover(bundle)
@@ -1452,12 +1485,20 @@ def retrieval_view(bundle: Path, *, legacy: bool) -> dict:
         }
     recall_error = None
     if not legacy:
-        try:
-            import sbc_recall  # the real recall path, not a model of it (B1)
-            sbc_recall.recall(bundle.resolve(), "okf-migrate-probe", "probes")
-        except Exception as exc:  # noqa: BLE001
-            recall_error = f"{type(exc).__name__}: {str(exc)[:100]}"
+        recall_error = _recall_probe(bundle, concepts)
     return {"concepts": view, "errors": errors, "recall_error": recall_error}
+
+
+def _recall_probe(bundle: Path, concepts: dict | None = None) -> str | None:
+    """Run the real recall, and the trust tier it reports, over the bundle (B1, F4)."""
+    try:
+        import sbc_recall  # the real recall path, not a model of it
+        sbc_recall.recall(bundle.resolve(), "okf-migrate-probe", "probes")
+        for c in (concepts or {}).values():
+            sbc.trust_tier(c["meta"])
+    except Exception as exc:  # noqa: BLE001
+        return f"{type(exc).__name__}: {str(exc)[:100]}"
+    return None
 
 
 def compare_views(before: dict, after: dict, held: set, repaired: dict) -> dict:

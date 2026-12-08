@@ -21,7 +21,10 @@ python3 scripts/okf_migrate.py recover --bundle knowledge  # only after an inter
    plan, the run stops and rolls back. Each replacement is atomic and keeps
    the file's permission bits.
 3. The real Core readers then run over the whole bundle and the result is
-   compared with what the legacy reader saw (`retrieval_check`).
+   compared with what the legacy reader saw (`retrieval_check`). The real
+   recall also runs. If it worked before the rewrite and fails after, the
+   run rolls back (`recall_broken_by_rewrite`); if it already failed, the
+   run goes on and reports `recall_ready: false` with `recall_error`.
 4. On any error, or any retrieval difference, every file is restored from
    the journal and the report carries `rollback`. On success a `committed`
    marker is published by rename, every touched directory is synced, and the
@@ -38,13 +41,14 @@ If the process is killed mid-run, the journal stays. `apply` refuses to run
 over it (exit 4). `recover` looks only at files the run had started to
 replace. It restores a file only if it still holds the migrated bytes and
 its backup matches the manifest checksum; anything else is refused and the
-journal is kept. A leftover temp file is deleted only when its bytes are
-the run's new bytes; any other file at that name is left alone. A run killed before the manifest was published replaced
-nothing, so `recover` just removes the partial journal. A second `apply`
-changes nothing, and still reports `retrieval_check.recall_ready`. One
-`apply` or `recover` runs per bundle at a time (`.okf-migrate.lock`), and
-every written file must pass the canonical reader; `apply`
-exits 1 when files are held or recall cannot read the whole bundle.
+journal is kept. A leftover temp file is deleted only when its bytes are the
+run's new bytes; any other file at that name is left alone. A run killed
+before the manifest was published replaced nothing, so `recover` just
+removes the partial journal. A second `apply` changes nothing, and still
+reports `retrieval_check.recall_ready`. One `apply` or `recover` runs per
+bundle at a time (`.okf-migrate.lock`), and every written file must pass the
+canonical reader; `apply` exits 1 when files are held or recall cannot read
+the whole bundle.
 
 ## Steps
 
@@ -100,16 +104,16 @@ Before a file is written, two checks run:
    under `x-sbc-legacy`. YAML comments are kept there too. Body lines are
    compared as a multiset, so a log or index rewrite cannot drop a line.
 
-Also held, never guessed: symbolic links, files with a byte order mark,
-YAML anchors and aliases, keys that are not plain strings (`yes` and `true`
-are one key to YAML 1.1), escaped surrogates, flow collections the old line
+Also held, never guessed: symbolic links, files with a byte order mark, YAML
+anchors and aliases, keys that are not plain strings (`yes` and `true` are
+one key to YAML 1.1), escaped surrogates, flow collections the old line
 reader kept as text, YAML comments on index and log pages, a body line that
-an added heading or description would duplicate, impossible log dates,
-trust fields that are not `{by, at}` events with a valid ISO 8601 extended
-date (a verified event needs an actor id), duplicate keys (YAML keeps only the last), a
-value that `x-sbc-legacy` already holds differently, and `verified: true`
-next to a timestamp that is not a valid date (a verified event is never
-written without a valid date). Explicit nulls are listed under
+an added heading or description would duplicate, impossible log dates, trust
+fields that are not `{by, at}` events with a valid ISO 8601 extended date (a
+verified event needs an actor id), duplicate keys (YAML keeps only the
+last), a value that `x-sbc-legacy` already holds differently, and `verified:
+true` next to a timestamp that is not a valid date (a verified event is
+never written without a valid date). Explicit nulls are listed under
 `x-sbc-legacy.null_keys`. Index and log pages keep their whole original
 frontmatter, plus the lines the step made up (`_added`), in one trailing
 `<!-- x-sbc-legacy: {...} -->` comment, so two different inputs never
