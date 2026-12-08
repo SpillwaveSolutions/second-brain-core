@@ -14,9 +14,12 @@ python3 scripts/okf_migrate.py recover --bundle knowledge  # only after an inter
 
 `plan` never writes. `apply` writes all planned files or none:
 
-1. Every original is saved to `.okf-migrate-journal/` (with a manifest of
-   checksums and permission bits) before the first file is replaced.
-2. Each file is replaced atomically and keeps its permission bits.
+1. Every original is saved to a private `.okf-migrate-journal/` (0700,
+   files 0600). Its manifest of checksums and permission bits is published
+   last, by an atomic rename, before the first file is replaced.
+2. Each file is re-read just before it is replaced. If it changed since the
+   plan, the run stops and rolls back. Each replacement is atomic and keeps
+   the file's permission bits.
 3. The real Core readers then run over the whole bundle and the result is
    compared with what the legacy reader saw (`retrieval_check`).
 4. On any error, or any retrieval difference, every file is restored from
@@ -24,9 +27,13 @@ python3 scripts/okf_migrate.py recover --bundle knowledge  # only after an inter
    removed.
 
 If the process is killed mid-run, the journal stays. `apply` refuses to run
-over it (exit 4). `recover` restores each file still holding the migrated
-bytes, refuses any file someone edited since, and removes the journal once
-nothing is refused. A second `apply` changes nothing.
+over it (exit 4). `recover` looks only at files the run had started to
+replace. It restores a file only if it still holds the migrated bytes and
+its backup matches the manifest checksum; anything else is refused and the
+journal is kept. A run killed before the manifest was published replaced
+nothing, so `recover` just removes the partial journal. A second `apply`
+changes nothing, and still reports `retrieval_check.recall_ready`; `apply`
+exits 1 when files are held or recall cannot read the whole bundle.
 
 ## Steps
 
@@ -56,13 +63,16 @@ own reader.
 - **`--writer brain`.** An operator's assertion that the legacy records came
   from working-knowledge's `brain.py`. That writer kept tags and links in
   separate fields and wrote every other value as a string (booleans only for
-  `verified`/`generated`). With the flag, records whose every line fits that
-  layout are accepted (`layout_accepted` lists each one), and plain values
-  YAML typed as numbers, dates, nulls or booleans get their source spelling
-  back.
-- **Other authored YAML** is authoritative. When YAML fails, the line parser
-  the old readers fell back to is used, which is how `author: Grok Bot:
-  Articles` was read.
+  `verified`/`generated`). With the flag, plain values YAML typed as
+  numbers, dates, nulls or booleans get their source spelling back. The
+  flag does not choose list boundaries: two different tag lists (`["a\n  -
+  b"]` and `["a", "b"]`) left the same bytes, so a record Core's repair
+  holds because of its lists stays held.
+- **Other authored YAML** is authoritative, as long as rewriting it keeps
+  every plain value's spelling. A plain `007`, `0x1F` or `yes` would come
+  back as `7`, `31` or `true`; the writer may have been given the string, so
+  the record is held. When YAML fails, the line parser the old readers fell
+  back to is used, which is how `author: Grok Bot: Articles` was read.
 
 ## Nothing is lost
 
@@ -76,10 +86,12 @@ Before a file is written, two checks run:
 
 Also held, never guessed: duplicate keys (YAML keeps only the last), a
 value that `x-sbc-legacy` already holds differently, and `verified: true`
-next to a timestamp that is not a valid date. Explicit nulls are listed
-under `x-sbc-legacy.null_keys`. Index and log metadata the body does not
-already say (type, author, timestamp) is kept in one trailing
-`<!-- x-sbc-legacy: {...} -->` comment.
+next to a timestamp that is not a valid date (a verified event is never
+written without a valid date). Explicit nulls are listed under
+`x-sbc-legacy.null_keys`. Index and log pages keep their whole original
+frontmatter in one trailing `<!-- x-sbc-legacy: {...} -->` comment, so two
+different inputs never produce the same page; a body that already holds
+such a comment is held.
 
 Only a real boolean `verified: true` becomes an event. A quoted `"true"` is
 a string; it is kept under `x-sbc-legacy` with no event.
@@ -101,5 +113,6 @@ writes a `human:` actor.
 A copy of a 2,513-file working bundle (not published), counts only. Without
 `--writer brain`: 2,269 files change, 241 held (219 with tags and links
 that bytes alone cannot prove, 16 ambiguous title spellings, 6 duplicate
-`rel` keys). With `--writer brain`: 2,474 change and 36 are held. The held
-files stay byte for byte and are listed for tickets.
+`rel` keys). `--writer brain` gives the same counts since it no longer
+chooses list boundaries. The retrieval check passes and a rerun changes
+nothing. The held files stay byte for byte and are listed for tickets.
