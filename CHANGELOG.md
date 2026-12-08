@@ -25,6 +25,16 @@
   `rank` and the signals used. Shared module `scripts/okf_rank.py`. It is
   promoted to the default only after the retrieval lab measures a gain on
   the #315 KPIs.
+- Tech Council round 11 on e816d4d (#363). The journal writes an empty
+  progress record before its manifest, so `recover` can tell a run that
+  replaced nothing from one whose progress was removed by hand; in that
+  case a file holding neither old nor new bytes is refused and its backup
+  kept. A recall failure rolls back unless it names a file this run left
+  alone. `recover` never cleans temp files through a linked folder.
+  `verify` refuses null keys and paths outside the bundle. `write` keeps
+  legacy `verified`, `timestamp` and `author` under `x-sbc-legacy`, tells
+  `true` from `1`, and reports a conflict without a traceback. A title of
+  `0` is a title.
 - Tech Council round 10 on 445e6f2 (#363). A rewrite that breaks a real
   recall which worked before now rolls back (`recall_broken_by_rewrite`);
   the probe also runs the trust tier for every concept. `sbc_common.py
