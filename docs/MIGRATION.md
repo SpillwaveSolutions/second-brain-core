@@ -63,17 +63,6 @@ own reader.
   reading and raises on the rest; a raised record is held byte for byte.
   Bytes cannot tell a `tags:` key from an author value that held
   `"a\ntags:\n  - off"`, so a record with lists is held by default.
-- **`--writer brain`.** An operator's assertion that the legacy records came
-  from working-knowledge's `brain.py`. That writer kept tags and links in
-  separate fields and wrote every other value as a string (booleans only for
-  `verified`/`generated`). With the flag, plain values YAML typed as
-  numbers, dates, nulls or booleans get their source spelling back. Any
-  other value whose spelling would change is still held. brain.py left
-  newlines unquoted, so two different tag lists (`["a\n  - b"]` and
-  `["a", "b"]`) left the same bytes: with the flag, a list whose items are
-  not all quoted is held. Use the flag only for records the default holds
-  for spelling; on a whole Working Knowledge bundle the default holds far
-  fewer files.
 - **Other authored YAML** is authoritative, as long as rewriting it keeps
   every plain value's spelling. A plain `007`, `0x1F` or `yes` would come
   back as `7`, `31` or `true`; the writer may have been given the string, so
@@ -101,9 +90,11 @@ value that `x-sbc-legacy` already holds differently, and `verified: true`
 next to a timestamp that is not a valid date (a verified event is never
 written without a valid date). Explicit nulls are listed under
 `x-sbc-legacy.null_keys`. Index and log pages keep their whole original
-frontmatter in one trailing `<!-- x-sbc-legacy: {...} -->` comment, so two
-different inputs never produce the same page; a body that already holds
-such a comment is held.
+frontmatter, plus the lines the step made up (`_added`), in one trailing
+`<!-- x-sbc-legacy: {...} -->` comment, so two different inputs never
+produce the same page. A body that already holds such a comment, a value
+JSON cannot carry exactly, and a log heading with no entry of its date are
+held. Hard links and anything reached through a symbolic link are held.
 
 Only a real boolean `verified: true` becomes an event. A quoted `"true"` is
 a string; it is kept under `x-sbc-legacy` with no event.
@@ -122,9 +113,8 @@ writes a `human:` actor.
 
 ## Results on a real bundle
 
-A copy of a 2,513-file working bundle (not published), counts only. Without
-`--writer brain`: 2,269 files change, 241 held (219 with tags and links
+A copy of a 2,513-file working bundle (not published), counts only:
+2,269 files change, 241 held (219 with tags and links
 that bytes alone cannot prove, 16 ambiguous title spellings, 6 duplicate
-`rel` keys). `--writer brain` holds 2,454, since it cannot prove list
-boundaries, so the live run uses the default. The retrieval check passes and a rerun changes
+`rel` keys). The retrieval check passes and a rerun changes
 nothing. The held files stay byte for byte and are listed for tickets.
