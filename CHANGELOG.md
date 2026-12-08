@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Tech Council round 7 on 401e14c (#363). Held, never guessed: bare CR
+  line breaks anywhere in a file, frontmatter with vertical tab, form feed,
+  NEL or Unicode line separators, and a log bullet one space in (a sibling
+  of the entry above, not a child). A body of only spaces, tabs or U+00A0
+  is kept. A tombstone is deleted only after the bundle directory is
+  synced. A cleanup warning exits 3, so an unattended run is not mistaken
+  for success, and a cleanup error during `recover` is reported instead of
+  raised.
 - Tech Council round 6 on 4c34a34 (#363). Held, never guessed: logs with
   CDATA, declarations, processing instructions or closing tags, log and
   index pages with line breaks other than `\n` (CRLF, CR, Unicode

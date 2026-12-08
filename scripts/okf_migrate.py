@@ -562,6 +562,10 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
             # Undated text that opens a day stays at the top of that day (F3).
             entries.append((section_date, section_date + "~", [line]))
         elif entries:
+            if re.match(r"^ [-*+]\s", line):
+                # One space short of the entry's content column: a sibling, not
+                # a child, and the sort would carry it with the wrong entry (M2).
+                raise Held("log has undated text after a dated entry")
             if line.strip() and not line[:1].isspace() and not _OWN_COMMENT.match(line) and \
                     (section_date is None or entries[-1][0] == section_date):
                 # Unindented text after an entry belongs to neither neighbour
@@ -848,6 +852,8 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
     record = {"path": rel, "steps": [], "notes": []}
 
     if block is None:
+        if re.search(r"\r(?!\n)", text):
+            raise Held("file has a bare CR line break, which readers turn into a new line")  # M1
         if is_log and "log" in steps and re.search(r"^[-*] +\d{4}-\d{2}-\d{2}", body, re.M):
             new_body, added, dropped, leftover = step_log({}, body)
             if new_body != body:
@@ -858,6 +864,11 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
                 return new_body, record
         return text, record
 
+    if re.search(r"\r(?!\n)", text):
+        raise Held("file has a bare CR line break, which readers turn into a new line")  # M1
+    if re.search("[\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]", block):
+        # The fallback reader splits on these and drops them; a rewrite would too (B1, L6).
+        raise Held("frontmatter has a line separator other than a line break")
     source = text
     if "yaml" in steps:
         text, repaired, _how = core_gate(text, block, body)
@@ -985,7 +996,8 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
         raise Held("the new frontmatter does not read back as the intended mapping")
     _check_lossless(old, meta)
     _check_shapes(meta)
-    new_text = new_fm + "\n" + body.lstrip("\r\n") if body.strip() else new_fm
+    # Only line breaks may go: a body of spaces, tabs or U+00A0 is content (B2).
+    new_text = new_fm + "\n" + body.lstrip("\r\n") if body.lstrip("\r\n") else new_fm
     try:
         sbc.parse_frontmatter(new_text, require_canonical=True)
     except sbc.FrontmatterError as exc:
@@ -1218,6 +1230,7 @@ def _clear_tombstone(bundle: Path) -> None:
         return
     if not _is_our_journal(tomb):
         raise Held(f"{TOMBSTONE} holds files this tool did not write: move it out of the bundle first")
+    _fsync_dir(bundle)  # the rename that made it a tombstone must be durable first (M3)
     shutil.rmtree(tomb)
 
 
@@ -1311,7 +1324,7 @@ def recover(bundle: Path) -> dict:
     if not refused:
         try:
             _discard_journal(bundle, journal, parents)  # a retry syncs too (F2)
-        except Held as exc:  # a foreign tombstone: files are restored, journal kept (C7)
+        except (Held, OSError) as exc:  # files are restored, journal kept (C7, L4)
             refused.append({"path": TOMBSTONE, "reason": str(exc)})
     return {"journal": True, "restored": restored, "refused": refused}
 
@@ -1613,8 +1626,8 @@ def main(argv=None) -> int:
             "hold_reasons": dict(Counter(re.sub(r"\d+", "N", h["reason"])[:80] for h in report["holds"]).most_common(10))
         }
     print(json.dumps(report, indent=2, default=str))
-    if report.get("error") or report.get("rollback"):
-        return 3
+    if report.get("error") or report.get("rollback") or report.get("warning"):
+        return 3  # a cleanup warning needs `recover` before the next apply (L3)
     check = report.get("retrieval_check") or {}
     if report["held"] or check.get("recall_ready") is False:
         return 1
