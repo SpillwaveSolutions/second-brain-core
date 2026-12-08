@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Tech Council round 4 on cd6d3e4 (#363). A finished run retires its
+  journal by renaming it to a tombstone before deleting it, so a cut
+  cleanup can never leave half the backups; `apply` and `recover` clear a
+  leftover tombstone. The `committed` marker is published by rename and
+  must read `ok`. `recover` syncs every restored file's directory before it
+  drops backups, retries included. Held, never guessed: list items the old
+  hand-written reader read as maps (`- urn:x`, `- todo:`), logs with code
+  fences, log entries before their first dated heading, and explicit YAML
+  tags. A headerless log records the headings it made up. Undated text that
+  opens a day stays at the top of that day. A bare timestamp read by the
+  line reader is no longer held. `#` lines inside block scalars are text,
+  not comments. Recall readiness uses the canonical reader and counts index
+  and log pages, and a bare `---` opens a block as it does in Core.
 - Tech Council round 3 on d7f4375 (#363). Held, never guessed: comments
   on block-scalar headers in lists and tagged values (read from YAML
   tokens), `~`, `Null` and `NULL` spellings, flow collections and list
