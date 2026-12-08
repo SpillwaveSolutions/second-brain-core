@@ -122,20 +122,23 @@ class TestLegacyValues(unittest.TestCase):
         block, body = m.split_frontmatter(text)
         return m.strict_read(block), body
 
-    def test_colon_authors_become_generated_by(self):
+    def test_colon_authors_with_lists_are_held(self):
+        # Codex 2026-12-07: a multi-line author or tag could leave the same
+        # bytes, so neither the default nor --writer brain may pick a reading.
         for author in ("Grok Bot: Articles", "Laptop: Articles"):
             text = (f"---\ntype: Concept\ntitle: T\nstatus: draft\ntimestamp: 2026-08-14T12:00:00Z\n"
                     f"author: {author}\ntags:\n  - a\n---\n\n# T\n")
             with self.assertRaises(m.Held):
-                self.migrate(text)  # bytes alone cannot rule out a multi-line author
-            new, rec = self.migrate(text, writer="brain")
-            meta, body = self.read_new(new)
-            self.assertEqual(meta["generated"], {"by": author, "at": "2026-08-14T12:00:00Z"})
-            self.assertEqual(meta["tags"], ["a"])
-            self.assertNotIn("author", meta)
-            self.assertEqual(body.lstrip("\n"), "# T\n")
-            self.assertIn("yaml", rec["steps"])
-            self.assertIn("--writer brain: tags and links", " ".join(rec["notes"]))
+                self.migrate(text)
+            with self.assertRaisesRegex(m.Held, "ambiguous"):
+                self.migrate(text, writer="brain")
+
+    def test_two_tag_lists_with_the_same_bytes_are_held(self):
+        # ["a\n  - b"] and ["a", "b"] leave identical old-writer bytes.
+        text = ("---\ntype: Concept\ntitle: T: x\nstatus: draft\ntimestamp: 2026-08-14T12:00:00Z\n"
+                "author: x/y\ntags:\n  - a\n  - b\n---\n")
+        with self.assertRaises(m.Held):
+            self.migrate(text, writer="brain")
 
     def test_actor_map_keeps_the_display_name(self):
         text = "---\ntype: Concept\ntitle: T\nstatus: draft\ntimestamp: 2026-08-14T12:00:00Z\nauthor: Grok Bot: Articles\n---\n"
@@ -144,13 +147,11 @@ class TestLegacyValues(unittest.TestCase):
         self.assertEqual(meta["generated"]["by"], "grok-bot/content-media")
         self.assertEqual(meta[m.LEGACY_KEY]["author"], "Grok Bot: Articles")
 
-    def test_line_reader_keeps_text_tags_as_text(self):
-        text = ("---\ntype: Concept\ntitle: Off: 007\ntimestamp: 2026-08-14T12:00:00Z\nauthor: A: B\n"
-                "tags:\n  - off\n  - 007\n  - yes\n---\n")
-        new, _ = self.migrate(text.replace("timestamp:", "status: draft\ntimestamp:"), writer="brain")
-        meta, _ = self.read_new(new)
-        self.assertEqual(meta["tags"], ["off", "007", "yes"])
-        self.assertEqual(meta["title"], "Off: 007")
+    def test_line_reader_text_tags_are_held(self):
+        text = ("---\ntype: Concept\ntitle: Off: 007\nstatus: draft\ntimestamp: 2026-08-14T12:00:00Z\n"
+                "author: A: B\ntags:\n  - off\n  - 007\n  - yes\n---\n")
+        with self.assertRaises(m.Held):
+            self.migrate(text, writer="brain")
 
     def test_old_cli_hash_is_held(self):
         # The old CLI wrote "Pick #2 # chosen" verbatim: title or comment? Unknowable.
@@ -217,14 +218,14 @@ class TestIndexAndLog(unittest.TestCase):
         text = "---\ntype: Index\ntitle: concepts\ntimestamp: 2026-01-01T00:00:00Z\n---\n\n# concepts\n\n- [A](/concepts/a.md)\n"
         new, rec = m.migrate_text("/concepts/index.md", text, ctx())
         self.assertEqual(new, '# concepts\n\n- [A](/concepts/a.md)\n\n'
-                              '<!-- x-sbc-legacy: {"timestamp": "2026-01-01T00:00:00Z", "type": "Index"} -->\n')
+                              '<!-- x-sbc-legacy: {"timestamp": "2026-01-01T00:00:00Z", "title": "concepts", "type": "Index"} -->\n')
         self.assertEqual(rec["steps"], ["index"])
-        self.assertEqual(rec["dropped_keys"], ["title"])
+        self.assertEqual(rec["dropped_keys"], [])
 
     def test_index_without_heading_gets_title(self):
         text = "---\ntype: Index\ntitle: Packs\ndescription: Context packs\n---\n- [A](/packs/a.md)\n"
         new, _ = m.migrate_text("/packs/index.md", text, ctx())
-        self.assertEqual(new, '# Packs\n\nContext packs\n\n- [A](/packs/a.md)\n\n<!-- x-sbc-legacy: {"type": "Index"} -->\n')
+        self.assertEqual(new, '# Packs\n\nContext packs\n\n- [A](/packs/a.md)\n\n<!-- x-sbc-legacy: {"description": "Context packs", "title": "Packs", "type": "Index"} -->\n')
 
     def test_root_index_is_left_to_ticket_368(self):
         text = '---\nokf_version: "0.2"\ntitle: Brain\n---\n\n# Brain\n'
@@ -451,7 +452,7 @@ class TestCodexFindings(unittest.TestCase):
         line = new.strip().splitlines()[-1]
         self.assertTrue(line.startswith("<!-- x-sbc-legacy: "))
         self.assertEqual(json.loads(line[len("<!-- x-sbc-legacy: "):-4]),
-                         {"type": "Index", "author": "x/y", "timestamp": "2026-01-01T00:00:00Z"})
+                         {"type": "Index", "title": "c", "author": "x/y", "timestamp": "2026-01-01T00:00:00Z"})
         log = "---\ntype: Log\ntitle: Log\nowner: me\n---\n# Log\n\n- 2026-01-01: a\n"
         with self.assertRaises(m.Held):  # unknown keys are still held
             self.migrate(log, rel="/log.md")
@@ -462,13 +463,48 @@ class TestCodexFindings(unittest.TestCase):
     def test_brain_writer_restores_strings(self):
         text = ('---\ntype: Article\ntitle: 007\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: x/y\n'
                 "tags:\n  - 1.50\n  - no\nverified: true\n---\n")
-        _, _, default = self.migrate(text)
-        self.assertEqual(default["title"], 7)  # authored YAML is authoritative by default
+        with self.assertRaisesRegex(m.Held, "spelling would be lost: title, tags"):
+            self.migrate(text)  # Codex 2026-12-07: never rewrite 007 as 7 by default
         _, _, meta = self.migrate(text, writer="brain")
         self.assertEqual((meta["title"], meta["tags"]), ("007", ["1.50", "no"]))
         self.assertEqual(meta[m.LEGACY_KEY]["verified"], True)
 
-    # 3. trust typing
+    # Codex re-review 2026-12-07 (issuecomment-7497982663), findings 1 and 4.
+    def test_plain_spellings_that_would_change_are_held(self):
+        for value in ("007", "0x1F", "yes", "True", "1_000", "+1"):
+            text = f'---\ntype: Article\ntitle: {value}\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: x/y\n---\n'
+            with self.assertRaisesRegex(m.Held, "spelling would be lost: title", msg=value):
+                self.migrate(text)
+        for value, typed in (("42", 42), ("true", True), ("3.5", 3.5)):
+            text = f'---\ntype: Article\ntitle: {value}\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: x/y\n---\n'
+            _, _, meta = self.migrate(text)
+            self.assertEqual(meta["title"], typed)
+
+    def test_distinct_index_inputs_stay_distinct(self):
+        body = "\n# c\n\nAlpha beta\n"
+        outs = set()
+        for fm in ("type: Index\ntitle: c\ndescription: Alpha", "type: Index\ntitle: c\ndescription: Alpha beta",
+                   "type: Index\ntitle: c"):
+            new, _, _ = self.migrate(f"---\n{fm}\n---\n{body}", rel="/c/index.md")
+            outs.add(new)
+        self.assertEqual(len(outs), 3)
+
+    def test_index_body_with_a_legacy_comment_is_held(self):
+        text = '---\ntype: Index\ntitle: c\n---\n\n# c\n\n<!-- x-sbc-legacy: {"type": "Index"} -->\n'
+        with self.assertRaisesRegex(m.Held, "already holds"):
+            self.migrate(text, rel="/c/index.md")
+
+    def test_verified_with_only_an_invalid_fallback_date_is_held(self):
+        text = "---\ntype: Article\ntitle: T\ngenerated:\n  by: x/y\ntimestamp: pending\nverified: true\n---\n"
+        with self.assertRaisesRegex(m.Held, "not a valid date"):
+            self.migrate(text)
+
+    def test_now_must_be_a_valid_time(self):
+        out = subprocess.run([sys.executable, str(SCRIPT), "plan", "--bundle", str(ROOT / "sample-knowledge"),
+                              "--now", "pending"], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("--now", out.stdout)
+
     def test_quoted_true_is_not_a_verification(self):
         _, _, meta = self.migrate('---\ntype: Article\ntitle: T\nverified: "true"\n---\n')
         self.assertNotIn("verified", meta)
@@ -548,7 +584,9 @@ class TestApplySafety(unittest.TestCase):
         before = self.snapshot()
         calls = []
 
-        def boom(path):
+        def boom(path, when):
+            if when != "after":
+                return
             calls.append(path)
             if len(calls) == 2:
                 raise OSError("injected")
@@ -578,8 +616,9 @@ class TestApplySafety(unittest.TestCase):
     def test_interrupted_run_recovers_from_journal(self):
         before = self.snapshot()
 
-        def die(path):
-            raise KeyboardInterrupt  # not caught: simulates a killed process
+        def die(path, when):
+            if when == "after":
+                raise KeyboardInterrupt  # not caught: simulates a killed process
         with self.assertRaises(KeyboardInterrupt):
             m.run(self.bundle, apply=True, now=NOW, fault=die)
         self.assertTrue((self.bundle / m.JOURNAL).exists())
@@ -592,8 +631,9 @@ class TestApplySafety(unittest.TestCase):
         self.assertEqual(m.recover(self.bundle)["journal"], False)
 
     def test_recover_never_clobbers_a_later_edit(self):
-        def die(path):
-            raise KeyboardInterrupt
+        def die(path, when):
+            if when == "after":
+                raise KeyboardInterrupt
         with self.assertRaises(KeyboardInterrupt):
             m.run(self.bundle, apply=True, now=NOW, fault=die)
         manifest = json.loads((self.bundle / m.JOURNAL / "manifest.json").read_text())
@@ -602,6 +642,84 @@ class TestApplySafety(unittest.TestCase):
         result = m.recover(self.bundle)
         self.assertEqual(len(result["refused"]), 1)
         self.assertEqual(touched.read_text(), "edited by a person\n")
+
+    # Codex re-review 2026-12-07 (issuecomment-7497982663), finding 3.
+    def test_killed_before_the_manifest_is_published(self):
+        before = self.snapshot()
+        original = m._write_private
+
+        def die_on_manifest(path, data):
+            if path.name == "manifest.json.tmp":
+                raise KeyboardInterrupt
+            original(path, data)
+        m._write_private = die_on_manifest
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                m.run(self.bundle, apply=True, now=NOW)
+        finally:
+            m._write_private = original
+        self.assertTrue((self.bundle / m.JOURNAL).exists())
+        self.assertEqual({p: b for p, b in self.snapshot().items() if m.JOURNAL not in p.parts}, before)
+        result = m.recover(self.bundle)
+        self.assertTrue(result["partial"])
+        self.assertFalse((self.bundle / m.JOURNAL).exists())
+        self.assertTrue(m.run(self.bundle, apply=True, now=NOW)["applied"])
+
+    def test_damaged_backup_is_never_restored(self):
+        def die(path, when):
+            if when == "after":
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            m.run(self.bundle, apply=True, now=NOW, fault=die)
+        journal = self.bundle / m.JOURNAL
+        manifest = json.loads((journal / "manifest.json").read_text())
+        touched = self.bundle / manifest["files"][0]["path"].lstrip("/")
+        written = touched.read_bytes()
+        backup = journal / "files" / "0.orig"
+        backup.chmod(0o600)
+        backup.write_bytes(b"damaged")
+        result = m.recover(self.bundle)
+        self.assertEqual(result["refused"][0]["reason"], "journal backup is missing or damaged")
+        self.assertEqual(touched.read_bytes(), written)
+        self.assertTrue(journal.exists())
+
+    def test_edit_after_planning_is_not_overwritten(self):
+        before = self.snapshot()
+        edited = {}
+
+        def person_edits(path, when):
+            if when == "before" and not edited:
+                path.write_text("edited by a person\n")
+                edited[path] = True
+        report = m.run(self.bundle, apply=True, now=NOW, fault=person_edits)
+        self.assertIn("ConcurrentEdit", report["error"])
+        (path,) = edited
+        self.assertEqual(path.read_text(), "edited by a person\n")
+        before[path] = b"edited by a person\n"
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse((self.bundle / m.JOURNAL).exists())
+
+    def test_journal_is_private(self):
+        seen = {}
+
+        def look(path, when):
+            journal = self.bundle / m.JOURNAL
+            seen["dir"] = journal.stat().st_mode & 0o777
+            seen["files"] = {p.stat().st_mode & 0o777 for p in (journal / "files").iterdir()}
+            seen["manifest"] = (journal / "manifest.json").stat().st_mode & 0o777
+        m.run(self.bundle, apply=True, now=NOW, fault=look)
+        self.assertEqual(seen, {"dir": 0o700, "files": {0o600}, "manifest": 0o600})
+
+    def test_no_change_apply_reports_recall_readiness(self):
+        m.run(self.bundle, apply=True, now=NOW)
+        (self.bundle / "_archive").mkdir(exist_ok=True)
+        (self.bundle / "_archive" / "bad.md").write_text("---\ntype: Concept\ntitle: a\n")
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertEqual(report["changed"], 0)
+        self.assertFalse(report["retrieval_check"]["recall_ready"])
+        out = subprocess.run([sys.executable, str(SCRIPT), "apply", "--bundle", str(self.bundle)],
+                             capture_output=True, text=True)
+        self.assertEqual(out.returncode, 1, out.stdout)
 
 
 if __name__ == "__main__":
