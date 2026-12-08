@@ -234,6 +234,13 @@ def legacy_read(block: str) -> tuple[dict, str]:
     except yaml.YAMLError:
         meta = line_read(block)
         method = "lines"
+        for number, line in enumerate(block.split("\n"), 1):
+            # A non-ASCII space at a value's edge: line start or end, or right
+            # after a space, tab, colon or list dash.
+            if re.search(r"(?:^|[ \t:-])[^\S \t\r\n]|[^\S \t\r\n][ \t\r]*$", line):
+                # U+00A0, U+3000 and friends: the line reader strips them, so the
+                # byte would vanish from the value (Tech Council round 8 C1).
+                raise Held(f"legacy line {number} has Unicode spacing at its edge")
         # The old readers fell back to sbc's hand-written parser. Where it
         # reads a line differently ("- urn:x" as {urn: x}), hold (B2).
         try:
@@ -401,7 +408,7 @@ def step_trust(meta: dict, legacy: dict, ctx: dict) -> list[str]:
 
 def _legacy_current(meta: dict) -> bool:
     """The old recall filter: every status but superseded and rejected."""
-    return meta.get("status") not in {"superseded", "rejected"}
+    return meta.get("status") not in ("superseded", "rejected")  # a list never crashes (C8)
 
 
 def step_lifecycle(meta: dict, legacy: dict, rel: str, ctx: dict) -> list[str]:
@@ -464,7 +471,7 @@ def step_index(meta: dict, body: str) -> tuple[str, list[str]]:
     if not _heading(body):
         if not title:
             raise Held("index has no heading and no title")
-        body = f"# {title}\n\n{body}"
+        body = f"# {_heading_text(title)}\n\n{body}"
         added.append(f"# {title}")
     if description and str(description) not in {ln.strip() for ln in body.splitlines()}:
         head, _, rest = body.partition("\n")
@@ -504,6 +511,13 @@ def _runs(seq: list[int]) -> list[list[int]]:
     return runs
 
 
+def _heading_text(title) -> str:
+    """A title that becomes a heading line must be one line of text (C3)."""
+    if not isinstance(title, str) or re.search("[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]", title):
+        raise Held("title cannot become a one-line heading")
+    return title
+
+
 _ODD_BREAK = re.compile("[\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
 
 
@@ -535,6 +549,7 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
     preamble: list[str] = []
     entries: list[tuple[str, str, list[str]]] = []  # (date, sort key, lines)
     section_date = None
+    entry_col = 2
     orphan = False
     dropped = []
     for line in lines[k:]:
@@ -558,13 +573,15 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
             orphan = True
         if entry:
             entries.append((entry.group(1)[:10], entry.group(1) + entry.group(2), [line]))
+            entry_col = len(re.match(r"^[-*+] +", line).group(0))
         elif section_date and (not entries or entries[-1][0] != section_date) and line.strip():
             # Undated text that opens a day stays at the top of that day (F3).
             entries.append((section_date, section_date + "~", [line]))
         elif entries:
-            if re.match(r"^ [-*+]\s", line):
-                # One space short of the entry's content column: a sibling, not
-                # a child, and the sort would carry it with the wrong entry (M2).
+            item = re.match(r"^( *)(?:[-*+]|\d{1,9}[.)])(?:\s|$)", line)
+            if item and len(item.group(1)) < entry_col:
+                # Left of the entry's content column: a sibling, not a child,
+                # and the sort would carry it with the wrong entry (M2, C2).
                 raise Held("log has undated text after a dated entry")
             if line.strip() and not line[:1].isspace() and not _OWN_COMMENT.match(line) and \
                     (section_date is None or entries[-1][0] == section_date):
@@ -584,7 +601,7 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
     if any(d not in entry_dates for d in heading_dates):
         raise Held("log has a dated heading with no entry of that date")
     if not title_line:
-        title_line = f"# {meta.get('title') or 'Log'}"
+        title_line = f"# {_heading_text(meta.get('title') or 'Log')}"
     added = [title_line] if title_line not in lines else []
     by_date: dict[str, list] = {}
     # Newest first. Python's sort is stable with reverse=True, so entries with
@@ -1264,7 +1281,10 @@ def recover(bundle: Path) -> dict:
     """
     journal = bundle / JOURNAL
     if not os.path.lexists(journal):
-        _clear_tombstone(bundle)
+        try:
+            _clear_tombstone(bundle)
+        except (Held, OSError) as exc:  # reported, never raised (C4)
+            return {"journal": False, "restored": [], "refused": [{"path": TOMBSTONE, "reason": str(exc)}]}
         return {"journal": False, "restored": [], "refused": []}
     if not _is_our_journal(journal):
         # Keep it in place: it may still hold the backups a rollback needs (C10).
@@ -1272,7 +1292,11 @@ def recover(bundle: Path) -> dict:
                    "then run recover again")
     manifest = journal / "manifest.json"
     if _committed(journal):
-        _discard_journal(bundle, journal)  # the run finished; only its cleanup was cut short
+        try:
+            _discard_journal(bundle, journal)  # the run finished; only its cleanup was cut short
+        except (Held, OSError) as exc:  # C4
+            return {"journal": True, "committed": True, "restored": [], "refused": [
+                {"path": JOURNAL, "reason": f"cleanup failed: {exc}"}]}
         return {"journal": True, "committed": True, "restored": [], "refused": []}
     if not manifest.exists():
         if (journal / "progress").exists():
@@ -1280,7 +1304,11 @@ def recover(bundle: Path) -> dict:
             return {"journal": True, "restored": [], "refused": [
                 {"path": JOURNAL, "reason": "progress recorded but the manifest is missing"}]}
         # Killed before the manifest was published: nothing was replaced.
-        _discard_journal(bundle, journal)
+        try:
+            _discard_journal(bundle, journal)
+        except (Held, OSError) as exc:  # C4
+            return {"journal": True, "partial": True, "restored": [], "refused": [
+                {"path": JOURNAL, "reason": f"cleanup failed: {exc}"}]}
         return {"journal": True, "partial": True, "restored": [], "refused": []}
     data = json.loads(manifest.read_text(encoding="utf-8"))
     progress = journal / "progress"
@@ -1305,7 +1333,11 @@ def recover(bundle: Path) -> dict:
         if old is None or _sha(old) != entry["old"]:
             refused.append({"path": entry["path"], "reason": "journal backup is missing or damaged"})
             continue
-        _write_atomic(path, old, entry["mode"])
+        try:
+            _write_atomic(path, old, entry["mode"])
+        except (OSError, Held) as exc:  # keep going; the journal stays for a retry (C5)
+            refused.append({"path": entry["path"], "reason": f"restore failed: {type(exc).__name__}: {exc}"})
+            continue
         restored.append(entry["path"])
     # After the restores (C7): remove only the temp files this run could have made (N12).
     for entry in data["files"]:
