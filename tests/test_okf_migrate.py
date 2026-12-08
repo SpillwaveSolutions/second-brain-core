@@ -1940,6 +1940,27 @@ class TestCouncilRound11Bundle(unittest.TestCase):
         self.assertEqual(self.files[0].read_text(), "a person edited this\n")
         self.assertTrue((self.bundle / m.JOURNAL / "files" / "0.orig").exists())
 
+    def test_round13_damaged_progress_never_crashes_recover(self):
+        self.interrupted()
+        (self.bundle / m.JOURNAL / "progress").write_bytes(b"\xff\xfe \xd9\xa1 0\n")
+        result = m.recover(self.bundle)
+        self.assertEqual(result["refused"], [])
+        for f in self.files:
+            self.assertEqual(f.read_text(), self.legacy.format(t=f.name[0]))
+
+    def test_round13_unreached_edit_is_refused_with_a_hint(self):
+        def die(path, when):
+            if when == "after" and path == self.files[0]:
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            m.run(self.bundle, apply=True, now=NOW, fault=die)
+        self.files[1].write_text("a person edited this\n")
+        result = m.recover(self.bundle)
+        reasons = [r["reason"] for r in result["refused"]]
+        self.assertEqual(len(reasons), 1)
+        self.assertIn("never migrated", reasons[0])
+        self.assertEqual(self.files[1].read_text(), "a person edited this\n")
+
     def test_b1_empty_progress_exists_before_the_manifest(self):
         seen = {}
         real = m.os.replace
