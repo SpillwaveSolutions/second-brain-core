@@ -81,6 +81,10 @@ They need better disclosure and a durable, reviewable place to write.
    `SECOND_BRAIN_ROOT`. Samples stay Northstar / Lumenfield fiction.
 7. **Three memories.** Procedural (skills, this file). Working (this
    turn + packed context). Institutional (the shared OKF tree).
+8. **New frontmatter keys.** Use an OKF key when one fits. Otherwise
+   name the key `x-<project>-<name>` (`x-sbc-`, `x-rkc-`, `x-pkc-`,
+   `x-sac-`, `x-okf-ge-`). Existing keys are grandfathered. See
+   `docs/EXTENSION-KEYS.md`.
 
 See `docs/GROK_BOT.md` for the binding contract and
 `docs/ISOLATION.md` in second-brain-core for the write protocol.

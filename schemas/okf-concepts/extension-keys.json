@@ -1,0 +1,600 @@
+{
+  "description": "Frontmatter key policy (planning-board#371, OKF v0.3 section 4.1). A new key that is not an OKF key must start with a registered x-<project>- prefix. Keys listed under grandfathered were in use before 2026-12-06 and keep their names.",
+  "okf_version": "0.3",
+  "okf_keys": [
+    "type",
+    "title",
+    "description",
+    "resource",
+    "tags",
+    "sources",
+    "usage_window",
+    "generated",
+    "verified",
+    "status",
+    "superseded_by",
+    "stale_after",
+    "runtime",
+    "parameters",
+    "computation",
+    "executor",
+    "attester",
+    "timestamp",
+    "okf_version",
+    "license"
+  ],
+  "prefixes": {
+    "x-sbc-": "second-brain-core",
+    "x-okf-ge-": "okf-plugin",
+    "x-rkc-": "research-knowledge-capture",
+    "x-pkc-": "project-knowledge-capture",
+    "x-sac-": "system-architecture-capture",
+    "x-dekc-": "data-engineering-knowledge-capture"
+  },
+  "grandfathered": [
+    {
+      "key": "acceptance_criteria",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "as_of",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "asset_path",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "attendees",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "auth",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "author",
+      "owners": [
+        "research-knowledge-capture",
+        "second-brain-core"
+      ]
+    },
+    {
+      "key": "base",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "base_image",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "branch",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "c4_level",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "capability",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "captured_at",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "cidr",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "claim_key",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "claim_kind",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "cloud",
+      "owners": [
+        "okf-plugin"
+      ]
+    },
+    {
+      "key": "conclusion",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "confidence",
+      "owners": [
+        "project-knowledge-capture",
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "date",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "default",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "diagram_format",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "diagram_kind",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "duration_minutes",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "ecosystem",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "end_state",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "engine",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "external_id",
+      "owners": [
+        "okf-plugin",
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "external_system",
+      "owners": [
+        "okf-plugin",
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "goal",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "goals",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "golden_thread",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "head",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "hypothesis",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "id",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "ingest_key",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "ingest_version",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "kind",
+      "owners": [
+        "project-knowledge-capture",
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "language",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "level",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "links",
+      "owners": [
+        "okf-plugin",
+        "project-knowledge-capture",
+        "research-knowledge-capture",
+        "second-brain-core",
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "locator",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "merged_at",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "name",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "order",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "origin_path",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "original_filename",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "outcome",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "owner",
+      "owners": [
+        "okf-plugin"
+      ]
+    },
+    {
+      "key": "owners",
+      "owners": [
+        "okf-plugin",
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "pain_points",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "parent",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "persona",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "platform",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "pr_number",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "preconditions",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "priority",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "prompt",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "protected",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "protocol",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "provider",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "related_code",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "release",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "replicas",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "repo",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "requirement_ids",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "resources",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "result",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "role",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "schema_version",
+      "owners": [
+        "okf-plugin",
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "severity",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "sla",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "source",
+      "owners": [
+        "project-knowledge-capture",
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "source_fingerprint",
+      "owners": [
+        "okf-plugin"
+      ]
+    },
+    {
+      "key": "source_hash",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "source_kind",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "sprint",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "steps",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "strategy",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "success_metric",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "success_outcome",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "tag",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "technology",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "text",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "tool",
+      "owners": [
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "trigger",
+      "owners": [
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "truth_state",
+      "owners": [
+        "okf-plugin",
+        "project-knowledge-capture",
+        "research-knowledge-capture",
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "vendor",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "verbatim",
+      "owners": [
+        "research-knowledge-capture"
+      ]
+    },
+    {
+      "key": "version",
+      "owners": [
+        "project-knowledge-capture",
+        "system-architecture-capture"
+      ]
+    },
+    {
+      "key": "wiki_key",
+      "owners": [
+        "okf-plugin",
+        "project-knowledge-capture"
+      ]
+    },
+    {
+      "key": "worklog_id",
+      "owners": [
+        "okf-plugin",
+        "project-knowledge-capture"
+      ]
+    }
+  ]
+}
