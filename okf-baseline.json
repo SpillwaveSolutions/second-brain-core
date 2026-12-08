@@ -1,0 +1,18 @@
+{
+  "bundles": {
+    "sample-knowledge": {
+      "errors": [
+        "concepts/index.md E004",
+        "concepts/northstar-concept.md E002",
+        "concepts/northstar-identity.md E002",
+        "packs/index.md E004",
+        "packs/northstar-contextpack.md E002",
+        "packs/northstar-typededge.md E002"
+      ],
+      "warnings": [
+        "index.md W117"
+      ]
+    }
+  },
+  "validator": "open-knowledge-format/open-knowledge-format@527e81aff55992be21507e97004286789126f88c"
+}
