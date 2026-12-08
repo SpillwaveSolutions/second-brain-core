@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from collections import Counter
 from pathlib import Path
 
@@ -1076,6 +1077,144 @@ class TestCouncilRound3Bundle(unittest.TestCase):
         m.recover(self.bundle)
         self.assertTrue(tmp.exists())
         self.assertEqual(self.x.read_text(), self.legacy)
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound4(unittest.TestCase):
+    """Tech Council round 4 on cd6d3e4: one test per confirmed repro."""
+
+    def migrate(self, text, rel="/concepts/a.md"):
+        return m.migrate_text(rel, text, ctx())[0]
+
+    def test_b2_list_items_the_old_reader_read_as_maps_are_held(self):
+        for item in ("urn:example", "todo:"):
+            text = f"---\ntype: Article\ntitle: a: b\ntags:\n  - {item}\n---\n"
+            with self.assertRaisesRegex(m.Held, "readers disagree|reader disagree", msg=item):
+                self.migrate(text)
+        out = self.migrate("---\ntype: Article\ntitle: a: b\ntags:\n  - one\n  - two\n---\n")
+        self.assertIn("  - one\n  - two\n", out)
+
+    def test_b3_logs_with_code_fences_are_held(self):
+        for fence in ("```", "~~~"):
+            body = f"# Log\n\n{fence}\n- 2026-01-01: a\n- 2026-01-02: b\n{fence}\n"
+            for text in (body, "---\ntype: Log\ntitle: Log\n---\n" + body):
+                with self.assertRaisesRegex(m.Held, "code fence", msg=text):
+                    self.migrate(text, rel="/log.md")
+
+    def test_f3_entry_before_its_heading_is_held(self):
+        with self.assertRaisesRegex(m.Held, "before its first dated heading"):
+            self.migrate("# Log\n\n- 2026-01-01: a\n\n## 2026-01-01\n", rel="/log.md")
+
+    def test_f3_headerless_logs_never_collide(self):
+        a = self.migrate("# Log\n\n- 2026-01-01: a\n", rel="/log.md")
+        b = self.migrate("# Log\n\n## 2026-01-01\n\n- 2026-01-01: a\n", rel="/log.md")
+        self.assertNotEqual(a, b)
+        self.assertIn('"_added": ["## 2026-01-01"]', a)
+
+    def test_f3_undated_text_stays_at_the_top_of_its_day(self):
+        out = self.migrate("# Log\n\n## 2026-01-01\n\nnote first\n- 2026-01-01T01:00:00Z: a\n"
+                           "- 2026-01-01T02:00:00Z: b\n", rel="/log.md")
+        day = out.split("## 2026-01-01")[1]
+        self.assertLess(day.index("note first"), day.index(": b"))
+        self.assertLess(day.index(": b"), day.index(": a"))
+
+    def test_f1_bare_fence_is_held(self):
+        with self.assertRaisesRegex(m.Held, "closing ---"):
+            self.migrate("---", rel="/c/index.md")
+
+    def test_f7_bare_timestamp_is_not_over_held(self):
+        out = self.migrate("---\ntitle: a: b\ntype: Article\ntimestamp: 2026-01-01T00:00:00Z\n---\n")
+        self.assertIn('timestamp: "2026-01-01T00:00:00Z"', out)
+
+    def test_f8_hash_lines_inside_block_scalars_are_text(self):
+        self.assertEqual(m.comment_lines("summary: |\n  # not a comment\n  text\nkey: v # real\n"), ["# real"])
+
+    def test_f9_explicit_tags_are_held(self):
+        with self.assertRaisesRegex(m.Held, "explicit YAML tag"):
+            self.migrate('---\ntype: Article\ntitle: T\ncode: !!int "007"\n---\n')
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound4Bundle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.bundle = self.tmp / "knowledge"
+        (self.bundle / "concepts").mkdir(parents=True)
+        (self.bundle / "index.md").write_text("# B\n")
+        self.legacy = '---\ntype: Concept\ntitle: x\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: Grok Bot: X\n---\n\n# x\n'
+        self.files = []
+        for name in ("a.md", "b.md"):
+            f = self.bundle / "concepts" / name
+            f.write_text(self.legacy.replace("title: x", f"title: {name[0]}"))
+            self.files.append(f)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_b1_cut_cleanup_never_leaves_a_mixed_bundle(self):
+        real = shutil.rmtree
+        state = {}
+
+        def cut(path, *a, **kw):
+            path = Path(path)
+            if path.name == m.TOMBSTONE and not state:
+                state["cut"] = True
+                (path / "committed").unlink()
+                (path / "files" / "0.orig").unlink()
+                raise KeyboardInterrupt
+            return real(path, *a, **kw)
+        with mock.patch.object(m.shutil, "rmtree", cut):
+            with self.assertRaises(KeyboardInterrupt):
+                m.run(self.bundle, apply=True, now=NOW)
+        migrated = [f.read_text() for f in self.files]
+        self.assertFalse((self.bundle / m.JOURNAL).exists())
+        result = m.recover(self.bundle)
+        self.assertEqual((result["restored"], result["refused"]), ([], []))
+        self.assertFalse((self.bundle / m.TOMBSTONE).exists())
+        self.assertEqual([f.read_text() for f in self.files], migrated)
+        self.assertTrue(all(t != self.legacy for t in migrated))
+
+    def test_f6_a_damaged_committed_marker_is_not_a_commit(self):
+        def die(path, when):
+            if when == "after":
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            m.run(self.bundle, apply=True, now=NOW, fault=die)
+        (self.bundle / m.JOURNAL / "committed").write_bytes(b"")
+        result = m.recover(self.bundle)
+        self.assertFalse(result.get("committed"))
+        self.assertEqual(len(result["restored"]), 1)
+        self.assertEqual(self.files[0].read_text(), self.legacy.replace("title: x", "title: a"))
+
+    def test_f2_recover_syncs_parents_before_dropping_backups(self):
+        def die(path, when):
+            if when == "after":
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            m.run(self.bundle, apply=True, now=NOW, fault=die)
+        synced = []
+        real = m._fsync_dir
+        with mock.patch.object(m, "_fsync_dir", lambda d: (synced.append(Path(d)), real(d))):
+            # The file is already restored (a retry): it must still be synced.
+            backup = (self.bundle / m.JOURNAL / "files" / "0.orig").read_bytes()
+            self.files[0].write_bytes(backup)
+            m.recover(self.bundle)
+        self.assertIn(self.bundle / "concepts", synced)
+        self.assertLess(synced.index(self.bundle / "concepts"), synced.index(self.bundle))
+
+    def test_f4_write_steps_aside_from_a_foreign_temp(self):
+        foreign = self.files[0].with_name(m._tmp_name(self.files[0], os.getpid()))
+        foreign.write_text("not ours")
+        m._write_atomic(self.files[0], b"new\n", 0o644)
+        self.assertEqual(self.files[0].read_bytes(), b"new\n")
+        self.assertEqual(foreign.read_text(), "not ours")
+
+    def test_f1_held_concept_or_broken_index_is_not_recall_ready(self):
+        (self.bundle / "concepts" / "s.md").write_text('---\ntype: Concept\ntitle: "\\ud800"\nauthor: a: b\n---\n')
+        (self.bundle / "c").mkdir()
+        (self.bundle / "c" / "index.md").write_text("---")
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertFalse(report["retrieval_check"]["recall_ready"])
 
 
 if __name__ == "__main__":
