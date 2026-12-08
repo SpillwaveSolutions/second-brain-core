@@ -28,9 +28,9 @@ current event by ``okf-migrate/0.3``, which readers report as
 machine-confirmed.
 
 What a writer was given decides a value, not what a reader made of it. Old
-Core CLI records go through Core's verified repair (``core_gate``);
-``--writer brain`` asserts the brain.py writer (``brain_strings``); other
-authored YAML is authoritative, with the old line parser as the fallback.
+Core CLI records go through Core's verified repair (``core_gate``); other
+authored YAML is authoritative when every plain spelling survives, with the
+old line parser as the fallback. Anything with two readings is held.
 
 ``apply`` writes all files or none: originals go to a journal first, and an
 error or a difference in what the real Core readers return rolls every file
@@ -333,6 +333,8 @@ def step_trust(meta: dict, legacy: dict, ctx: dict) -> list[str]:
                 _save(legacy, "timestamp", stamp)
             meta["generated"] = new_generated
             notes.append("timestamp and author moved to generated")
+    elif isinstance(generated, bool) and stamp not in (None, "") and not stamp_ok:
+        raise Held("generated is a flag and the timestamp is not a valid date, so no event can be built")
     elif isinstance(generated, bool):
         _save(legacy, "generated", generated)
         del meta["generated"]
@@ -452,6 +454,12 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
             entries[-1][2].append(line)
         else:
             preamble.append(line)
+    # Every dated heading must come back: one with no entry, or with entries
+    # of another date, would vanish in the rewrite (Tech Council N3).
+    heading_dates = [ln.strip()[3:].strip() for ln in dropped]
+    entry_dates = {e[0] for e in entries}
+    if any(d not in entry_dates for d in heading_dates):
+        raise Held("log has a dated heading with no entry of that date")
     if not title_line:
         title_line = f"# {meta.get('title') or 'Log'}"
     added = [title_line] if title_line not in lines else []
@@ -506,11 +514,7 @@ def _is_cli_record(block: str, text: str = "") -> bool:
     return sbc._RAW_CLOCK.search(text or block) is not None
 
 
-_BRAIN_BOOL_KEYS = {"verified", "generated"}
-_BRAIN_LIST_KEYS = {"tags", "links"}
-
-
-def lost_spellings(block: str) -> list[tuple[str, str]]:
+def lost_spellings(block: str) -> list[tuple[tuple, str]]:
     """Plain values whose source spelling the rewrite would not keep.
 
     YAML reads a plain ``007`` as the integer 7, ``yes`` as true and ``0x1F``
@@ -518,7 +522,8 @@ def lost_spellings(block: str) -> list[tuple[str, str]]:
     old writer may have been given the string "007", and nothing in the bytes
     says which, so such a record is held rather than rewritten. Values whose
     spelling survives (``42``, ``true``, ``3.5``) read the same before and
-    after. Returns (dotted key path, source spelling) pairs.
+    after. Returns (key path tuple, source spelling) pairs. Paths are
+    tuples, so a key named ``a.b`` is never confused with ``a`` then ``b``.
     """
     try:
         root = yaml.compose(block, Loader=StrictLoader)
@@ -529,10 +534,10 @@ def lost_spellings(block: str) -> list[tuple[str, str]]:
     def walk(node, path):
         if isinstance(node, yaml.MappingNode):
             for k, v in node.value:
-                walk(v, f"{path}.{k.value}" if path else str(k.value))
+                walk(v, path + (str(k.value),))
         elif isinstance(node, yaml.SequenceNode):
             for n, v in enumerate(node.value):
-                walk(v, f"{path}[{n}]")
+                walk(v, path + (n,))
         elif isinstance(node, yaml.ScalarNode) and node.style is None:
             if node.tag in ("tag:yaml.org,2002:str", "tag:yaml.org,2002:null"):
                 return
@@ -540,71 +545,8 @@ def lost_spellings(block: str) -> list[tuple[str, str]]:
             if dump_frontmatter({"v": value}) != f"---\nv: {node.value}\n---\n":
                 out.append((path, node.value))
 
-    walk(root, "")
+    walk(root, ())
     return out
-
-
-def brain_strings(block: str, meta: dict, method: str) -> list[str]:
-    """Undo YAML's implicit typing for records brain.py wrote (``--writer brain``).
-
-    brain.py wrote every value as a string, except booleans for
-    ``verified``/``generated`` and lists for ``tags``/``links``. It skipped
-    None, and wrote an empty list as a bare ``tags:``. A plain ``007`` it
-    wrote was the string "007"; YAML reads 7. This restores the source
-    spelling of each plain scalar YAML typed as something else. Changes
-    ``meta`` in place and returns the keys it fixed.
-    """
-    fixed = []
-    if method == "lines":
-        # The line reader keeps strings, except bare true/false.
-        for key, value in list(meta.items()):
-            if isinstance(value, bool) and key not in _BRAIN_BOOL_KEYS:
-                meta[key] = "true" if value else "false"
-                fixed.append(key)
-        return fixed
-    root = yaml.compose(block, Loader=StrictLoader)
-    if not isinstance(root, yaml.MappingNode):
-        return fixed
-
-    def source(node, keep_bool):
-        if not isinstance(node, yaml.ScalarNode) or node.style is not None:
-            return None
-        if node.tag == "tag:yaml.org,2002:str":
-            return None
-        if keep_bool and node.tag == "tag:yaml.org,2002:bool":
-            return None
-        return node.value
-
-    for key_node, node in root.value:
-        key = key_node.value
-        if key not in meta and node.tag != "tag:yaml.org,2002:null":
-            continue
-        if isinstance(node, yaml.ScalarNode) and node.tag == "tag:yaml.org,2002:null" and node.value == "":
-            if key in _BRAIN_LIST_KEYS:
-                meta[key] = []
-                fixed.append(key)
-            continue
-        if isinstance(node, yaml.SequenceNode) and key == "tags":
-            items = [source(item, False) for item in node.value]
-            if any(v is not None for v in items):
-                meta[key] = [v if v is not None else meta[key][n] for n, v in enumerate(items)]
-                fixed.append(key)
-            continue
-        if isinstance(node, yaml.SequenceNode) and key == "links":
-            for n, item in enumerate(node.value):
-                if not isinstance(item, yaml.MappingNode):
-                    continue
-                for k_node, v_node in item.value:
-                    v = source(v_node, False)
-                    if v is not None:
-                        meta[key][n][k_node.value] = v
-                        fixed.append(key)
-            continue
-        value = source(node, key in _BRAIN_BOOL_KEYS)
-        if value is not None:
-            meta[key] = value
-            fixed.append(key)
-    return sorted(set(fixed))
 
 
 def core_gate(text: str, block: str, body: str) -> tuple[str, list[str], str]:
@@ -641,30 +583,36 @@ def _legacy_comment(leftover: dict) -> str:
 
 
 def _with_comment(body: str, leftover: dict, added: list[str]) -> str:
+    """Keep the old frontmatter and the lines the step made up.
+
+    With the synthesized lines listed (``_added``), a body that already said
+    a line and one that did not can never give the same page (N1). Values
+    JSON cannot carry exactly (bytes, dates as objects) are held.
+    """
+    leftover = dict(leftover)
+    if added:
+        leftover["_added"] = list(added)
     if not leftover:
         return body
+    try:
+        exact = json.loads(json.dumps(leftover, sort_keys=True, ensure_ascii=False)) == leftover
+    except (TypeError, ValueError):
+        exact = False
+    if not exact:
+        raise Held("index or log metadata has a value JSON cannot keep exactly")
     line = _legacy_comment(leftover)
     added.append(line)
     return body.rstrip("\n") + "\n\n" + line + "\n"
 
 
-def _at_path(meta, path: str):
-    """Value at a lost_spellings path such as ``tags[1]`` or ``a.b``."""
-    cur = meta
-    for part in re.findall(r"[^.\[\]]+|\[\d+\]", path):
-        if part.startswith("["):
-            n = int(part[1:-1])
-            if not isinstance(cur, list) or n >= len(cur):
-                return None
-            cur = cur[n]
-        else:
-            if not isinstance(cur, dict) or part not in cur:
-                return None
-            cur = cur[part]
-    return cur
+def _show(path: tuple) -> str:
+    out = ""
+    for part in path:
+        out += f"[{part}]" if isinstance(part, int) else (f".{part}" if out else part)
+    return out
 
 
-def _check_line_values(meta: dict) -> None:
+def _check_line_values(meta: dict, block: str) -> None:
     """The line reader only knows strings, booleans and flat lists of them.
 
     A flow value such as ``[true, {x: "y"}]`` stays one string to that
@@ -672,6 +620,21 @@ def _check_line_values(meta: dict) -> None:
     """
     def flat(v):
         return isinstance(v, (str, bool))
+    # An unquoted value the old line reader kept as text but YAML would type
+    # (42, 3.5, null) or read differently (&a foo) is retyped by a rewrite.
+    for number, line in enumerate(block.splitlines(), 1):
+        m = re.match(r"^\s*(?:-\s+)?(?:[A-Za-z_][\w.-]*:\s+)?(.*)$", line)
+        raw = (m.group(1) if m else "").strip()
+        if not raw or raw[0] in "\"'#" or raw in ("true", "false") or line.strip().startswith("#"):
+            continue
+        if re.match(r"^[A-Za-z_][\w.-]*:\s*$", line.strip()):
+            continue
+        try:
+            seen = yaml.load(f"v: {raw}", Loader=StrictLoader)
+        except yaml.YAMLError:
+            continue  # YAML cannot read it at all: the line reader's text is the only reading
+        if not (isinstance(seen, dict) and seen.get("v") == raw):
+            raise Held(f"legacy line {number}: YAML would read {raw[:30]!r} as something else")
     for key, value in meta.items():
         if isinstance(value, str) and value[:1] in "[{" and value[-1:] in "]}":
             raise Held(f"{key} is a flow collection the old line reader kept as text")
@@ -680,24 +643,10 @@ def _check_line_values(meta: dict) -> None:
             raise Held(f"{key} holds a value the old line reader did not type")
 
 
-def _brain_list_boundaries(block: str) -> None:
-    """brain.py left newlines unquoted, so a plain item followed by another
-    item could have been one item holding ``"\n  - next"`` (Tech Council H6).
-    """
-    root = yaml.compose(block, Loader=StrictLoader)
-    if not isinstance(root, yaml.MappingNode):
-        return
-    for key, node in root.value:
-        if not isinstance(node, yaml.SequenceNode):
-            continue
-        scalars = []
-        for item in node.value:
-            if isinstance(item, yaml.MappingNode):
-                scalars += [v for _, v in item.value]
-            else:
-                scalars.append(item)
-        if any(isinstance(n, yaml.ScalarNode) and n.style is None for n in scalars[:-1]):
-            raise Held(f"--writer brain cannot prove where the {key.value} list items end")
+def _no_block_scalar_comments(block: str) -> None:
+    """``title: | # note``: PyYAML drops that comment (Tech Council N5)."""
+    if re.search(r"^[^#\n]*:\s*[|>][-+0-9]*[ \t]+#", block, re.M):
+        raise Held("a block scalar header carries a comment")
 
 
 def _no_comments(block: str) -> None:
@@ -753,25 +702,16 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
 
     old, method = legacy_read(block)
     record["read"] = method
-    if ctx.get("writer") == "brain":
-        fixed = brain_strings(block, old, method)
-        if fixed:
-            record.setdefault("repaired", []).extend(fixed)
-            record["notes"].append("--writer brain: plain values YAML typed as non-strings restored as strings")
-    lost = lost_spellings(block) if method == "yaml" else []
-    # --writer brain restores some spellings. Any path it did not restore to
-    # its exact source spelling still loses it (Tech Council B1).
-    lost = [p for p, spelling in lost if _at_path(old, p) != spelling]
+    lost = [p for p, _spelling in lost_spellings(block)] if method == "yaml" else []
     if method == "lines":
-        _check_line_values(old)
+        _check_line_values(old, block)
+    _no_block_scalar_comments(block)
 
     def keep_spelling():
         # Checked only when the file would be rewritten, so a second run over
         # migrated files stays a no-op.
-        if ctx.get("writer") == "brain" and method == "yaml":
-            _brain_list_boundaries(block)
         if lost:
-            raise Held(f"plain value spelling would be lost: {', '.join(lost[:3])}")
+            raise Held("plain value spelling would be lost: " + ", ".join(_show(p) for p in lost[:3]))
 
     strict_ok = method == "yaml"
     if strict_ok and isinstance(old.get("type"), str) and old["type"] in sbc.OWNED_TYPES:
@@ -913,11 +853,15 @@ def _mode(path: Path) -> int:
     return path.stat().st_mode & 0o7777
 
 
+def _tmp_name(path: Path, pid: int) -> str:
+    # A short name: the original may already sit at the file-name length limit.
+    return f".okf-migrate-{pid}-{hashlib.sha256(path.name.encode('utf-8')).hexdigest()[:12]}.tmp"
+
+
 def _write_atomic(path: Path, data: bytes, mode: int) -> None:
     """Replace one file. Keeps its permission bits; never widens them."""
     # A short name: the original may already sit at the file-name length limit.
-    tag = hashlib.sha256(path.name.encode("utf-8")).hexdigest()[:12]
-    tmp = path.with_name(f".okf-migrate-{os.getpid()}-{tag}.tmp")
+    tmp = path.with_name(_tmp_name(path, os.getpid()))
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -932,7 +876,6 @@ def _write_atomic(path: Path, data: bytes, mode: int) -> None:
     _fsync_dir(path.parent)
 
 
-_TMP_NAME = re.compile(r"\.okf-migrate-\d+-[0-9a-f]{12}\.tmp")
 LOCK = ".okf-migrate.lock"
 
 
@@ -947,8 +890,6 @@ def bundle_lock(bundle: Path):
         except BlockingIOError:
             raise Held("another migrate apply or recover is running on this bundle") from None
         yield
-        with contextlib.suppress(OSError):
-            os.unlink(bundle / LOCK)
     finally:
         os.close(fd)
 
@@ -988,6 +929,7 @@ def _journal_open(bundle: Path, plans: list) -> Path:
         raise Held(f"{JOURNAL} exists from an interrupted run: run `okf_migrate.py recover` first")
     journal.mkdir(mode=0o700)
     os.chmod(journal, 0o700)
+    _fsync_dir(bundle)
     (journal / "files").mkdir(mode=0o700)
     os.chmod(journal / "files", 0o700)
     entries = []
@@ -996,9 +938,10 @@ def _journal_open(bundle: Path, plans: list) -> Path:
         entries.append({"n": n, "path": rel, "mode": mode, "old": _sha(old), "new": _sha(new)})
     _fsync_dir(journal / "files")
     staged = journal / "manifest.json.tmp"
-    _write_private(staged, json.dumps({"files": entries}, indent=1).encode("utf-8"))
+    _write_private(staged, json.dumps({"pid": os.getpid(), "files": entries}, indent=1).encode("utf-8"))
     os.replace(staged, journal / "manifest.json")
     _fsync_dir(journal)
+    _fsync_dir(bundle)
     return journal
 
 
@@ -1020,9 +963,6 @@ def recover(bundle: Path) -> dict:
     journal = bundle / JOURNAL
     if not journal.exists():
         return {"journal": False, "restored": [], "refused": []}
-    for tmp in bundle.rglob(".okf-migrate-*.tmp"):
-        if _TMP_NAME.fullmatch(tmp.name):  # only names _write_atomic makes (L6)
-            tmp.unlink()
     manifest = journal / "manifest.json"
     if not manifest.exists():
         if (journal / "progress").exists():
@@ -1033,6 +973,10 @@ def recover(bundle: Path) -> dict:
         shutil.rmtree(journal)
         return {"journal": True, "partial": True, "restored": [], "refused": []}
     data = json.loads(manifest.read_text(encoding="utf-8"))
+    # Remove only the temp files this run could have made (N12).
+    for entry in data["files"]:
+        path = bundle / entry["path"].lstrip("/")
+        path.with_name(_tmp_name(path, data.get("pid", -1))).unlink(missing_ok=True)
     progress = journal / "progress"
     started = set()
     if progress.exists():
@@ -1065,8 +1009,7 @@ class ConcurrentEdit(Exception):
     """A file changed between planning and writing."""
 
 
-def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fault=None,
-        writer: str = "") -> dict:
+def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fault=None) -> dict:
     """Plan every file, then (with apply) write them all or none.
 
     ``fault`` is a test hook: a callable run after each replacement.
@@ -1076,7 +1019,6 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         "actor_map": actor_map or {},
         "now": now or _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "unmapped": Counter(),
-        "writer": writer,
     }
     changed, held, by_step, plans = [], [], Counter(), []
     total = 0
@@ -1084,9 +1026,11 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         total += 1
         rel = "/" + path.relative_to(bundle).as_posix()
         try:
-            if path.is_symlink() or any(p.is_symlink() for p in path.relative_to(bundle).parents
-                                        if str(p) != "." and (bundle / p).is_symlink()):
+            if path.is_symlink() or any((bundle / p).is_symlink() for p in path.relative_to(bundle).parents
+                                        if p != Path(".")):
                 raise Held("symbolic link: replacing it would turn it into a regular file")
+            if path.stat().st_nlink > 1:
+                raise Held("hard link: replacing it would split it from its other names")
             raw = path.read_bytes()
             if raw.startswith(b"\xef\xbb\xbf"):
                 raise Held("file starts with a byte order mark")
@@ -1259,8 +1203,6 @@ def main(argv=None) -> int:
         p.add_argument("--actor-map", help="JSON object mapping legacy author names to actor ids")
         p.add_argument("--now", help="timestamp for carried-forward events (default: now, UTC)")
         p.add_argument("--summary", action="store_true", help="omit per-file lists from the report")
-        p.add_argument("--writer", choices=["brain"], default="",
-                       help="assert which tool wrote the legacy records (see core_gate, brain_strings)")
     args = ap.parse_args(argv)
     if yaml is None:
         print(json.dumps({"error": "PyYAML is required: pip install pyyaml"}))
@@ -1293,7 +1235,7 @@ def main(argv=None) -> int:
     try:
         with (bundle_lock(bundle) if args.cmd == "apply" else contextlib.nullcontext()):
             report = run(bundle, apply=args.cmd == "apply", steps=steps, actor_map=actor_map, now=args.now,
-                         writer=args.writer)
+                         )
     except Held as exc:
         print(json.dumps({"error": str(exc)}))
         return 4
