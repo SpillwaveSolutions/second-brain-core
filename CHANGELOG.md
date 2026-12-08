@@ -1,6 +1,42 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-08)
+
+OKF v0.3 release. What changes for you:
+
+- **Trust tiers.** `generated: {by, at}` and `verified` events give each
+  concept a tier: unverified, machine-confirmed, or human-reviewed.
+- **Lifecycle words.** `status` is `draft`, `stable`, or `deprecated`.
+- **Typed edges in the body.** Each frontmatter edge also has a plain body
+  link, so OKF-only readers follow it.
+- **YAML-safe frontmatter.** Values that YAML would misread are quoted.
+- **`x-` extension keys.** A new non-OKF key is named `x-<project>-<name>`.
+- **One-pass migration.** `scripts/okf_migrate.py` moves an OKF v0.2 bundle
+  to v0.3 in one pass. A startup note offers `/sbc-migrate` only when a
+  bundle needs it, and a low-cost checker (Haiku in Claude Code, a Codex
+  mini model in Codex) explains each held file.
+- **Derived ranking ships off.** `OKF_RANK=derived` is opt-in.
+
+### Methodology
+
+- **One-pass migration, tested on heavy legacy fixtures.** Second Brain
+  Core's `okf_migrate.py` does every OKF v0.3 repair in one pass. Its suite
+  (more than 270 tests) runs it on fixtures that carry the legacy spellings found in real
+  brains.
+- **Retrieval checked before and after.** Each apply runs the real recall and
+  the trust tier for every concept before and after the rewrite. If the
+  rewrite breaks recall, the run rolls back and keeps the old bytes.
+- **13 Tech Council review rounds.** Three reviewer seats (Grok, Codex, and
+  Claude Opus) graded the migration in each round. The final round passed at
+  79/100 with no reproduced blockers.
+- **A live repair of one private brain.** The migration ran on a
+  2,535-file private brain: it rewrote 2,293 files and held 242 for a later
+  fix. Retrieval did not change, and a second run found 0 changes.
+- **Derived ranking measured before release.** The retrieval lab ran
+  `OKF_RANK=derived` on the #315 KPIs. Recall and tokens were identical to
+  the default ranking, so derived ranking ships off.
+
+### Details
 
 - Frontmatter key policy (planning-board#371, OKF v0.3 section 4.1): a new
   non-OKF key is named `x-<project>-<name>`. `docs/EXTENSION-KEYS.md` states
