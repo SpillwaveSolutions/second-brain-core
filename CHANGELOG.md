@@ -10,6 +10,16 @@
   `rank` and the signals used. Shared module `scripts/okf_rank.py`. It is
   promoted to the default only after the retrieval lab measures a gain on
   the #315 KPIs.
+- Tech Council round 9 on 8e12964 (#363). `recall_ready` now also runs
+  the real recall and reports `recall_error` when it raises, and recall no
+  longer crashes on a list-valued `status`. `sbc_common.py verify` refuses
+  to overwrite a legacy `verified` value (true, or a note) instead of
+  replacing it. `recover` keeps going after a read error, and never widens
+  a file mode the user tightened. Held, never guessed: an index
+  description that cannot be one body line, and a log line left of its
+  entry's content column (paragraphs, quotes). The legacy comment escapes
+  NEL and Unicode line separators. YAML comments keep trailing spaces, and
+  a number title becomes a heading.
 - Tech Council round 8 on 0770575 (#363). Held, never guessed: a
   non-ASCII space (U+00A0, U+3000, U+2000 to U+200A) at the edge of a value
   the line reader would strip, a log list item left of its entry's content

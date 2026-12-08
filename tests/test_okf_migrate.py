@@ -1638,7 +1638,7 @@ class TestCouncilRound8(unittest.TestCase):
     def test_c3_titles_that_cannot_be_one_heading_line_are_held(self):
         for rel, body in (("/c/index.md", "\nbody\n"), ("/log.md", "\n- 2026-01-01: a\n")):
             kind = "Index" if "index" in rel else "Log"
-            with self.assertRaisesRegex(m.Held, "one-line heading", msg=rel):
+            with self.assertRaisesRegex(m.Held, "one-line body line", msg=rel):
                 self.migrate(f'---\ntype: {kind}\ntitle: "a\\u2028b"\n---\n' + body, rel=rel)
 
 
@@ -1702,6 +1702,106 @@ class TestCouncilRound8Bundle(unittest.TestCase):
             'author: Grok Bot: X\n---\n')
         report = m.run(self.bundle, apply=True, now=NOW)
         self.assertNotIn("error", report)
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound9(unittest.TestCase):
+    """Tech Council round 9 on 8e12964: one test per confirmed repro."""
+
+    def migrate(self, text, rel="/concepts/a.md"):
+        return m.migrate_text(rel, text, ctx())[0]
+
+    def test_m2_index_description_must_be_one_line(self):
+        for desc in ('"a\\Lb"', '"a\\Nb"', '"a\\rb"', '"a\\nb"'):
+            with self.assertRaisesRegex(m.Held, "one-line body line", msg=desc):
+                self.migrate(f"---\ntype: Index\ntitle: c\ndescription: {desc}\n---\n\n# c\n", rel="/c/index.md")
+
+    def test_m2_legacy_comment_escapes_separators(self):
+        text = '---\ntype: Log\ntitle: "a\\u2028b"\n---\n# Log\n\n- 2026-01-01: a\n- 2026-01-02: b\n'
+        out = self.migrate(text, rel="/log.md")
+        self.assertNotIn("\u2028", out)
+        self.assertIn("\\u2028", out)
+        self.assertEqual(self.migrate(out, rel="/log.md"), out)
+
+    def test_m3_lines_left_of_the_content_column_are_held(self):
+        for body in ("# Log\n\n- 2026-01-01T01:00:00Z: a\n\n para\n- 2026-01-01T02:00:00Z: b\n",
+                     "# Log\n\n- 2026-01-01T01:00:00Z: a\n > q\n- 2026-01-01T02:00:00Z: b\n"):
+            with self.assertRaisesRegex(m.Held, "undated text", msg=body):
+                self.migrate(body, rel="/log.md")
+
+    def test_l1_comment_keeps_trailing_spaces(self):
+        self.assertEqual(m.comment_lines("a: b # note  \n"), ["# note  "])
+        self.assertEqual(m.comment_lines("a: b # note\u00a0\n"), ["# note\u00a0"])
+
+    def test_l3_number_title_becomes_a_heading(self):
+        out = self.migrate("---\ntype: Index\ntitle: 2026\n---\n\nbody\n", rel="/c/index.md")
+        self.assertTrue(out.startswith("# 2026\n"))
+
+    def test_l4_list_item_unicode_space_edge_is_held(self):
+        text = "---\ntype: Article\ntitle: a: b\ntags:\n  - one\u00a0\n---\n"
+        with self.assertRaisesRegex(m.Held, "Unicode spacing"):
+            self.migrate(text)
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound9Bundle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.bundle = self.tmp / "knowledge"
+        (self.bundle / "concepts").mkdir(parents=True)
+        (self.bundle / "index.md").write_text("# B\n")
+        self.legacy = '---\ntype: Concept\ntitle: {t}\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: Grok Bot: X\n---\n\n# x\n'
+        self.files = []
+        for name in ("a.md", "b.md"):
+            f = self.bundle / "concepts" / name
+            f.write_text(self.legacy.format(t=name[0]))
+            self.files.append(f)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def interrupted(self):
+        def die(path, when):
+            if when == "after" and path == self.files[1]:
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            m.run(self.bundle, apply=True, now=NOW, fault=die)
+
+    def test_b1_recall_ready_runs_the_real_recall(self):
+        import sbc_recall
+        with mock.patch.object(sbc_recall, "recall", side_effect=TypeError("unhashable type: 'list'")):
+            report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertFalse(report["retrieval_check"]["recall_ready"])
+        self.assertIn("TypeError", report["retrieval_check"]["recall_error"])
+
+    def test_b1_list_status_does_not_crash_real_recall(self):
+        import sbc_recall
+        (self.bundle / "concepts" / "s.md").write_text(
+            '---\ntype: Article\ntitle: s\nstatus: [active]\n---\n\n# s\n\n3 probes\n')
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertIsNone(report["retrieval_check"]["recall_error"])
+        sbc_recall.recall(self.bundle.resolve(), "probes", "probes")  # no TypeError
+
+    def test_m1_read_error_does_not_stop_recovery(self):
+        self.interrupted()
+        real = Path.read_bytes
+
+        def deny(self_, *a, **kw):
+            if self_ == self.files[0]:
+                raise PermissionError(13, "denied")
+            return real(self_, *a, **kw)
+        with mock.patch.object(Path, "read_bytes", deny):
+            result = m.recover(self.bundle)
+        self.assertEqual((len(result["restored"]), len(result["refused"])), (1, 1))
+        self.assertTrue((self.bundle / m.JOURNAL).exists())
+        self.assertEqual(m.recover(self.bundle)["refused"], [])
+        self.assertEqual([f.read_text() for f in self.files], [self.legacy.format(t=t) for t in "ab"])
+
+    def test_l2_recover_never_widens_a_tightened_mode(self):
+        self.interrupted()
+        os.chmod(self.files[0], 0o600)
+        m.recover(self.bundle)
+        self.assertEqual(self.files[0].stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":
