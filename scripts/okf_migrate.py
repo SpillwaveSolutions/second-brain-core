@@ -407,6 +407,7 @@ def _heading(body: str) -> bool:
 
 def step_index(meta: dict, body: str) -> tuple[str, list[str]]:
     """#364: subdirectory index pages carry no frontmatter."""
+    _plain_breaks(body)
     extra = set(meta) - _INDEX_KEYS
     if extra:
         raise Held(f"index frontmatter has keys with no place in the body: {sorted(extra)}")
@@ -457,15 +458,26 @@ def _runs(seq: list[int]) -> list[list[int]]:
     return runs
 
 
+_ODD_BREAK = re.compile("[\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]")
+
+
+def _plain_breaks(body: str) -> None:
+    """Only \\n breaks: splitting on others would move text across lines (C2)."""
+    if _ODD_BREAK.search(body):
+        raise Held("page has line breaks other than \\n (CRLF, CR or Unicode separators)")
+
+
 def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
     """#364: log.md has no frontmatter and dated headings, newest first."""
+    _plain_breaks(body)
     extra = set(meta) - _LOG_KEYS
     if extra:
         raise Held(f"log frontmatter has keys with no place in the body: {sorted(extra)}")
     lines = body.splitlines()
     if any(re.match(r"^ {0,3}(```|~~~)", ln) for ln in lines):
         raise Held("log has a code fence; entries inside it are not log entries")  # B3
-    if any(re.match(r"^\s*<(!--|[A-Za-z])", ln) and not _OWN_COMMENT.match(ln) for ln in lines):
+    if any(re.match(r"^\s*<(!--|![A-Za-z\[]|\?|/?[A-Za-z])", ln) and not _OWN_COMMENT.match(ln)
+           for ln in lines):  # comments, CDATA, declarations, processing, open and close tags (C1)
         raise Held("log has an HTML block or comment; entries inside it are not log entries")  # B-1
     title_line = None
     k = 0
@@ -504,10 +516,11 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
             # Undated text that opens a day stays at the top of that day (F3).
             entries.append((section_date, section_date + "~", [line]))
         elif entries:
-            if re.match(r"^[-*+] ", line) and section_date and entries[-1][0] == section_date:
-                # Between two entries it belongs to neither for sure; the
-                # newest-first sort would move it (M-2).
-                raise Held("log has an undated bullet after a dated entry")
+            if line.strip() and not line[:1].isspace() and not _OWN_COMMENT.match(line) and \
+                    (section_date is None or entries[-1][0] == section_date):
+                # Unindented text after an entry belongs to neither neighbour
+                # for sure; the newest-first sort would move it (M-2, C4).
+                raise Held("log has undated text after a dated entry")
             entries[-1][2].append(line)
         else:
             preamble.append(line)
@@ -566,7 +579,8 @@ def _flatten(value, prefix=()):
 
 
 def _nonblank(text: str) -> Counter:
-    return Counter(line.rstrip() for line in text.splitlines() if line.strip())
+    # split("\n"), not splitlines(): a Unicode separator must not pass as a break (C2).
+    return Counter(line.rstrip() for line in text.split("\n") if line.strip())
 
 
 def _is_cli_record(block: str, text: str = "") -> bool:
@@ -791,6 +805,7 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
         if is_log and "log" in steps and re.search(r"^[-*] +\d{4}-\d{2}-\d{2}", body, re.M):
             new_body, added, dropped, leftover = step_log({}, body)
             if new_body != body:
+                _no_old_comment(body)  # one legacy comment per page (C6)
                 new_body = _with_comment(new_body, leftover, added)  # F3, M-3: say what changed
                 _check_body(body, new_body, added, dropped)
                 record["steps"].append("log")
@@ -956,13 +971,13 @@ def _check_lossless(old: dict, new: dict) -> None:
 
 def _check_body(before: str, after: str, added: list[str], dropped: list[str]) -> None:
     kept = _nonblank(before) - Counter(d.rstrip() for d in dropped)
-    clash = Counter(a.rstrip() for a in "\n".join(added).splitlines() if a.strip()) & kept
+    clash = Counter(a.rstrip() for a in "\n".join(added).split("\n") if a.strip()) & kept
     if clash:
         # An added line equal to an existing one makes two inputs give one
         # output (Tech Council H5).
         raise Held(f"an added line already appears in the body: {next(iter(clash))[:60]!r}")
     lost = _nonblank(before) - _nonblank(after) - Counter(d.rstrip() for d in dropped)
-    extra = _nonblank(after) - _nonblank(before) - Counter(a.rstrip() for a in "\n".join(added).splitlines())
+    extra = _nonblank(after) - _nonblank(before) - Counter(a.rstrip() for a in "\n".join(added).split("\n"))
     if lost or extra:
         sample = next(iter(lost or extra))
         raise Held(f"body lines would change: {sample[:60]!r}")
@@ -1065,9 +1080,19 @@ def _journal_open(bundle: Path, plans: list) -> Path:
     removes the partial journal.
     """
     journal = bundle / JOURNAL
-    if journal.exists():
-        raise Held(f"{JOURNAL} exists from an interrupted run: run `okf_migrate.py recover` first")
-    journal.mkdir(mode=0o700)
+    try:
+        journal.mkdir(mode=0o700)
+    except FileExistsError:
+        # Another run's journal: never ours to delete (C3).
+        raise Held(f"{JOURNAL} exists from an interrupted run: run `okf_migrate.py recover` first") from None
+    try:
+        return _journal_fill(bundle, journal, plans)
+    except Exception:
+        shutil.rmtree(journal, ignore_errors=True)  # only the journal this call created
+        raise
+
+
+def _journal_fill(bundle: Path, journal: Path, plans: list) -> Path:
     os.chmod(journal, 0o700)
     _fsync_dir(bundle)
     (journal / "files").mkdir(mode=0o700)
@@ -1097,24 +1122,33 @@ def _mark_started(journal: Path, n: int) -> None:
 
 
 _JOURNAL_NAMES = {"files", "manifest.json", "manifest.json.tmp", "progress", "committed", "committed.tmp"}
+_CORE_NAMES = {"files", "manifest.json", "progress", "committed"}
+_OS_LITTER = re.compile(r"^(\.DS_Store|\._.*|Thumbs\.db|desktop\.ini)$")  # left by file browsers (C10)
 
 
 def _is_our_journal(path: Path) -> bool:
     """A real directory holding only what this tool writes (M-1)."""
     if path.is_symlink() or not path.is_dir():
         return False
+    names = set()
     for entry in path.iterdir():
+        if _OS_LITTER.match(entry.name) and entry.is_file() and not entry.is_symlink():
+            continue
         if entry.name not in _JOURNAL_NAMES or entry.is_symlink():
             return False
+        names.add(entry.name)
         if entry.name == "files":
             if not entry.is_dir():
                 return False
             for f in entry.iterdir():
+                if _OS_LITTER.match(f.name) and f.is_file() and not f.is_symlink():
+                    continue
                 if f.is_symlink() or not f.is_file() or not re.fullmatch(r"\d+\.orig", f.name):
                     return False
         elif not entry.is_file():
             return False
-    return True
+    # Empty (a cleanup cut short), or holding something only a journal holds (C9).
+    return not names or bool(names & _CORE_NAMES)
 
 
 def _clear_tombstone(bundle: Path) -> None:
@@ -1123,7 +1157,7 @@ def _clear_tombstone(bundle: Path) -> None:
     if not os.path.lexists(tomb):
         return
     if not _is_our_journal(tomb):
-        raise Held(f"{TOMBSTONE} is not a migrate journal: move it out of the bundle first")
+        raise Held(f"{TOMBSTONE} holds files this tool did not write: move it out of the bundle first")
     shutil.rmtree(tomb)
 
 
@@ -1155,12 +1189,14 @@ def recover(bundle: Path) -> dict:
     restored only if its checksum matches the manifest, and only over bytes
     the migration wrote; anything else is refused and the journal is kept.
     """
-    _clear_tombstone(bundle)
     journal = bundle / JOURNAL
     if not os.path.lexists(journal):
+        _clear_tombstone(bundle)
         return {"journal": False, "restored": [], "refused": []}
     if not _is_our_journal(journal):
-        raise Held(f"{JOURNAL} is not a migrate journal: move it out of the bundle first")
+        # Keep it in place: it may still hold the backups a rollback needs (C10).
+        raise Held(f"{JOURNAL} holds files this tool did not write: remove only those files, "
+                   "then run recover again")
     manifest = journal / "manifest.json"
     if _committed(journal):
         _discard_journal(bundle, journal)  # the run finished; only its cleanup was cut short
@@ -1174,17 +1210,6 @@ def recover(bundle: Path) -> dict:
         _discard_journal(bundle, journal)
         return {"journal": True, "partial": True, "restored": [], "refused": []}
     data = json.loads(manifest.read_text(encoding="utf-8"))
-    # Remove only the temp files this run could have made (N12).
-    for entry in data["files"]:
-        path = bundle / entry["path"].lstrip("/")
-        base = _tmp_name(path, data.get("pid", -1))
-        for tmp in [path.with_name(base), *path.parent.glob(glob.escape(base[:-4]) + "-*.tmp")]:
-            try:
-                ours = tmp.is_file() and not tmp.is_symlink() and _sha(tmp.read_bytes()) == entry["new"]
-            except OSError:
-                ours = False  # unreadable: not provably ours, so leave it (M-6)
-            if ours:
-                tmp.unlink()  # only a temp file with this run's exact bytes (O4)
     progress = journal / "progress"
     started = set()
     if progress.exists():
@@ -1209,8 +1234,25 @@ def recover(bundle: Path) -> dict:
             continue
         _write_atomic(path, old, entry["mode"])
         restored.append(entry["path"])
+    # After the restores (C7): remove only the temp files this run could have made (N12).
+    for entry in data["files"]:
+        path = bundle / entry["path"].lstrip("/")
+        base = _tmp_name(path, data.get("pid", -1))
+        for tmp in [path.with_name(base), *path.parent.glob(glob.escape(base[:-4]) + "-*.tmp")]:
+            try:
+                ours = tmp.is_file() and not tmp.is_symlink() and _sha(tmp.read_bytes()) == entry["new"]
+            except OSError:
+                ours = False  # unreadable: not provably ours, so leave it (M-6)
+            if ours:
+                try:
+                    tmp.unlink()  # only a temp file with this run's exact bytes (O4)
+                except OSError:
+                    pass  # a temp that cannot go never blocks the rollback (C7)
     if not refused:
-        _discard_journal(bundle, journal, parents)  # a retry syncs too (F2)
+        try:
+            _discard_journal(bundle, journal, parents)  # a retry syncs too (F2)
+        except Held as exc:  # a foreign tombstone: files are restored, journal kept (C7)
+            refused.append({"path": TOMBSTONE, "reason": str(exc)})
     return {"journal": True, "restored": restored, "refused": refused}
 
 
@@ -1294,8 +1336,7 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         report["error"] = str(exc)
         return report
     except OSError as exc:
-        # Nothing was replaced yet. Remove the partial journal (Tech Council M4).
-        shutil.rmtree(bundle / JOURNAL, ignore_errors=True)
+        # Nothing was replaced yet; _journal_open removed what it created (M4, C3).
         report["error"] = f"could not write the journal: {type(exc).__name__}: {exc}"
         return report
     try:
@@ -1325,12 +1366,16 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
     try:
         _write_private(journal / "committed.tmp", b"ok\n")
         os.replace(journal / "committed.tmp", journal / "committed")
-        _fsync_dir(journal)
     except Exception as exc:  # no commit recorded: roll back, like any other failure (M-5)
         report["error"] = f"could not record the commit: {type(exc).__name__}: {exc}"
         report["rollback"] = recover(bundle)
         return report
-    _discard_journal(bundle, journal, {p[0].parent for p in plans})
+    report["applied"] = True  # the commit is recorded; recover will only finish cleanup (C5)
+    try:
+        _fsync_dir(journal)
+        _discard_journal(bundle, journal, {p[0].parent for p in plans})
+    except (OSError, Held) as exc:
+        report["warning"] = f"migrated; journal cleanup is incomplete, run recover: {type(exc).__name__}: {exc}"
     report["applied"] = True
     return report
 

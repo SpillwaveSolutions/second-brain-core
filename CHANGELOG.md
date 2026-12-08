@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Tech Council round 6 on 4c34a34 (#363). Held, never guessed: logs with
+  CDATA, declarations, processing instructions or closing tags, log and
+  index pages with line breaks other than `\n` (CRLF, CR, Unicode
+  separators), unindented undated text after a log entry in any log, and a
+  second legacy comment on a log with no frontmatter. Body checks split on
+  `\n` only. A journal folder is only removed by the call that created it,
+  so a lost race never deletes another run's backups. Once the commit is
+  recorded, a later sync or cleanup failure reports `applied` with a
+  warning to run `recover`. `recover` restores first and cleans temp files
+  and the tombstone afterwards, so neither can block a rollback. File
+  browser litter (`.DS_Store`, `._*`) in a journal is ignored, and a folder
+  holding only `committed.tmp` is not taken for a journal.
 - Tech Council round 5 on dfd2612 (#363). Held, never guessed: logs with
   HTML blocks or comments, an undated bullet after a dated log entry,
   multi-line plain strings, and times that overflow when normalized (a
