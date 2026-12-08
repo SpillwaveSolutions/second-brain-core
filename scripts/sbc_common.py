@@ -16,6 +16,9 @@ try:
 except ImportError:
     yaml = None
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from okf_v03 import dump_frontmatter as _okf_dump_frontmatter, quote as _okf_quote  # noqa: E402
+
 
 OWNED_TYPES = {
     "Concept": "concepts",
@@ -43,20 +46,362 @@ def slugify(title: str) -> str:
     return s.strip("-") or "untitled"
 
 
-def parse_frontmatter(text: str) -> tuple[dict, str]:
-    if not text.startswith("---"):
+class FrontmatterError(ValueError):
+    """Frontmatter that a standard YAML parser cannot read (OKF v0.3 E002)."""
+
+
+def frontmatter_hint() -> str:
+    if yaml is None:
+        return "install PyYAML in the Python environment running Core"
+    return "run: sbc_common.py repair-frontmatter --bundle <bundle>"
+
+
+_OPENING_FENCE = re.compile(r"\A\ufeff?---[ \t]*\r?$", re.MULTILINE)
+_FENCE = re.compile(r"^---[ \t]*\r?$", re.MULTILINE)
+_SURROGATE = re.compile(r"[\ud800-\udfff]")
+_SURROGATE_ESCAPE = re.compile(r"\\(?:u|U0000)[dD][89a-fA-F]")
+# Consume escaped backslashes so a literal "\\ud83d\\ude80" stays literal.
+_PAIR = re.compile(r"\\\\|\\(?:u|U0000)([dD][89aAbB][\da-fA-F]{2})"
+                   r"\\(?:u|U0000)([dD][c-fC-F][\da-fA-F]{2})", re.ASCII)
+
+
+if yaml is not None:
+    class _OKFLoader(yaml.SafeLoader):
+        """OKF keeps implicit dates and timestamps as strings."""
+
+    _OKFLoader.yaml_implicit_resolvers = {
+        ch: [(tag, rx) for tag, rx in entries if tag != "tag:yaml.org,2002:timestamp"]
+        for ch, entries in yaml.SafeLoader.yaml_implicit_resolvers.items()
+    }
+
+
+    class _LegacyLoader(_OKFLoader):
+        """Check whether combining UTF-16 escapes would collapse distinct field names."""
+
+        def construct_mapping(self, node, deep=False):
+            mapping = super().construct_mapping(node, deep=deep)
+            normalized_keys = set()
+            for key in mapping:
+                if isinstance(key, str) and _SURROGATE.search(key):
+                    normalized = key.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+                    if normalized in mapping or normalized in normalized_keys:
+                        raise FrontmatterError(
+                            f"Unicode repair would create a duplicate mapping key at line {node.start_mark.line + 1}; "
+                            "resolve the conflicting keys manually"
+                        )
+                    normalized_keys.add(normalized)
+            return mapping
+
+
+def _load_okf_yaml(block: str, *, check_legacy_keys: bool = False):
+    try:
+        return yaml.load(block, Loader=_LegacyLoader if check_legacy_keys else _OKFLoader)
+    except FrontmatterError:
+        raise
+    except (ValueError, OverflowError) as exc:
+        raise FrontmatterError(f"invalid YAML scalar: {exc}") from exc
+
+
+def _join_pair(match: re.Match) -> str:
+    if match[1] is None:
+        return match[0]
+    high, low = int(match[1], 16), int(match[2], 16)
+    return chr(0x10000 + ((high - 0xD800) << 10) + low - 0xDC00)
+
+
+def _normalize_legacy_unicode(block: str) -> tuple[str, list[int]]:
+    """Repair only decoded surrogate pairs inside double-quoted YAML tokens."""
+    if not _SURROGATE_ESCAPE.search(block):
+        return block, []
+    pieces, lines = [], []
+    start = 0
+    for token in yaml.scan(block):
+        if not isinstance(token, yaml.ScalarToken) or token.style != '"' or not _SURROGATE.search(token.value):
+            continue
+        line = token.start_mark.line + 1
+        try:
+            normalized = token.value.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+        except UnicodeDecodeError as exc:
+            raise FrontmatterError(
+                f"unpaired Unicode surrogate at line {line}; replace the invalid escape with the intended character"
+            ) from exc
+        left, right = token.start_mark.index, token.end_mark.index
+        spelling = _PAIR.sub(_join_pair, block[left:right])
+        # YAML also permits line continuations between escapes. In that case
+        # re-quote only this token from its verified value, retaining any anchor.
+        if yaml.safe_load(spelling) != normalized:
+            spelling = _okf_quote(normalized)
+        pieces.extend((block[start:left], spelling))
+        start = right
+        lines.append(line)
+    if lines:
+        _load_okf_yaml(block, check_legacy_keys=True)
+    pieces.append(block[start:])
+    return "".join(pieces), lines
+
+
+def _frontmatter_bounds(text: str) -> tuple[int, int, int] | None:
+    opening = _OPENING_FENCE.match(text)
+    if opening is None:
+        return None
+    closing = _FENCE.search(text, opening.end())
+    if closing is None:
+        raise FrontmatterError("frontmatter is missing its closing --- line")
+    return opening.end(), closing.start(), closing.end()
+
+
+def parse_frontmatter(text: str, *, lenient: bool = False, require_canonical: bool = False) -> tuple[dict, str]:
+    """Split and parse frontmatter.
+
+    Invalid YAML raises FrontmatterError. ``lenient=True`` falls back to the
+    hand-written parser for explicit recovery (planning-board#363).
+    """
+    bounds = _frontmatter_bounds(text)
+    if bounds is None:
         return {}, text
-    parts = text.split("---", 2)
-    if len(parts) < 3:
-        return {}, text
+    start, end, body_start = bounds
+    block, body = text[start:end], text[body_start:].lstrip("\r\n")
     if yaml:
         try:
-            return yaml.safe_load(parts[1]) or {}, parts[2].lstrip("\n")
-        except yaml.YAMLError:
-            # Common author strings contain a colon ("Grok Bot: Second Brain Core").
-            # Fall back so validate/pack still work when PyYAML is installed.
-            pass
-    return _parse_frontmatter_naive(parts[1]), parts[2].lstrip("\n")
+            block, legacy_lines = _normalize_legacy_unicode(block)
+            if require_canonical and legacy_lines:
+                raise FrontmatterError(f"legacy Unicode surrogate pair at line {legacy_lines[0]}")
+            meta = _load_okf_yaml(block)
+        except yaml.YAMLError as exc:
+            if lenient:
+                return _parse_frontmatter_naive(block), body
+            mark = getattr(exc, "problem_mark", None)
+            where = f" at line {mark.line + 1}" if mark is not None else ""
+            problem = getattr(exc, "problem", None) or str(exc).splitlines()[0]
+            raise FrontmatterError(f"invalid YAML{where}: {problem}") from exc
+        if meta is None and all(not line.strip() or line.lstrip().startswith("#") for line in block.splitlines()):
+            return {}, body
+        if not isinstance(meta, dict):
+            if lenient:
+                return _parse_frontmatter_naive(block), body
+            raise FrontmatterError("frontmatter is not a YAML mapping")
+        if require_canonical:
+            _check_core_strings(block, meta)
+        return meta, body
+    if not lenient:
+        raise FrontmatterError("PyYAML is required for strict frontmatter parsing")
+    return _parse_frontmatter_naive(block), body
+
+
+# The old Core CLI wrote these schema-defined strings verbatim. A successful
+# YAML parse alone cannot distinguish 007 from 7, or a literal # from a comment.
+_STRING_FIELDS = {"title", "author", "description", "status", "timestamp"}
+_INLINE_HASH = re.compile(r"[ \t]+#")
+_LEGACY_STAMP = re.compile(r"^timestamp: [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\r?\nauthor: ", re.M)
+
+
+def _ambiguous_hash(field: str, line: int) -> FrontmatterError:
+    return FrontmatterError(
+        f"ambiguous # in {field} at line {line}; quote the intended string "
+        "and leave any YAML comment outside the quotes"
+    )
+
+
+def _has_string_fields(meta: dict) -> bool:
+    tags = meta.get("tags", [])
+    return (isinstance(tags, list) and all(isinstance(tag, str) for tag in tags)
+            and all(isinstance(meta[k], str) for k in _STRING_FIELDS.intersection(meta)))
+
+
+def _check_core_strings(block: str, meta: dict) -> None:
+    """Diagnose ambiguous Core fields during strict preflight."""
+    if not isinstance(meta, dict) or not isinstance(meta.get("type"), str) or meta["type"] not in OWNED_TYPES:
+        return
+    # The old writer put an unquoted UTC timestamp immediately before author.
+    # That layout warrants checking, but cannot establish where a comment starts.
+    check_types = not _has_string_fields(meta) or _LEGACY_STAMP.search(block) is not None
+    if not check_types and not _INLINE_HASH.search(block):
+        return
+    # Inspect tags without constructing dates. OKF accepts date-looking
+    # timestamps, but an ordinary YAML reader must still get strings for tags.
+    root = yaml.compose(block, Loader=yaml.SafeLoader)
+    seen = set()
+    for key, node in root.value:
+        field = key.value
+        if field == "tags":
+            if not isinstance(node, yaml.SequenceNode):
+                raise FrontmatterError(f"tags at line {node.start_mark.line + 1} must be a list of strings; review manually")
+            items = node.value
+        elif isinstance(field, str) and field in _STRING_FIELDS:
+            items = [node]
+        else:
+            continue
+        if field in seen:
+            raise FrontmatterError(f"duplicate {field} at line {key.start_mark.line + 1}; select the intended value manually")
+        seen.add(field)
+        for item in items:
+            line = item.start_mark.line + 1
+            if not isinstance(item, yaml.ScalarNode):
+                raise FrontmatterError(f"{field} at line {line} must contain strings; quote the intended value manually")
+            start, end = item.start_mark.index, item.end_mark.index
+            # The old CLI accepted an independent --body. Even an exact copy
+            # of a heading or actor line cannot identify an inline comment.
+            if item.style is None and _INLINE_HASH.match(block, end):
+                raise _ambiguous_hash(field, line)
+            if not check_types:
+                continue
+            spelling = block[start:end]
+            is_string = item.tag == "tag:yaml.org,2002:str" or (
+                field == "timestamp" and item.tag == "tag:yaml.org,2002:timestamp"
+            )
+            plain = item.style is None and spelling == item.value and bool(spelling)
+            if not plain and (not is_string or item.style is None):
+                raise FrontmatterError(f"ambiguous {field} at line {line}; quote the intended string manually")
+            if not is_string:
+                raise FrontmatterError(f"legacy string spelling in {field} at line {line}; quote the intended value")
+    if not _has_string_fields(meta):
+        raise FrontmatterError("inherited or ambiguous Core string field; quote the intended strings manually")
+
+
+# Every legacy write/init/index has a bare UTC timestamp. The current writer
+# quotes it. This identifies records needing the stronger check, never values.
+_RAW_CLOCK = re.compile(r"^timestamp: (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)\r?$", re.M)
+_CLI_FIELDS = {
+    ("type", "title", "status", "timestamp", "author"),
+    ("type", "title", "timestamp"),
+    ("okf_version", "title", "description", "timestamp"),
+}
+
+
+def _cannot_verify(detail: str) -> FrontmatterError:
+    return FrontmatterError(f"{detail}. Verify the complete original metadata and re-emit it with the current "
+                            "serializer (quote literal strings). File held for owner review")
+
+
+def _repair_flat_cli(source: str) -> tuple[str, list[str]]:
+    """Recover only fixed, flat CLI records with one literal string per line."""
+    expected = {}
+    lines = source.split("\n")
+    changed = []
+    crlf = source.endswith("\r\n")
+    for number, line in enumerate(lines[1:-1], 2):
+        if line.endswith("\r") != crlf:
+            raise _cannot_verify(f"ambiguous carriage return or mixed line ending at line {number}")
+        key, sep, value = line.removesuffix("\r").partition(": ")
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) or key in expected:
+            raise _cannot_verify(f"ambiguous legacy field or list boundary at line {number}")
+        if _INLINE_HASH.search(value):
+            raise _ambiguous_hash(key, number)
+        # YAML properties, quoting, escapes, block/flow syntax, whitespace
+        # boundaries and continuations can have two distinct interpretations.
+        if (not re.fullmatch(r"[\w./+\-][\w ./:,+#\-]*", value)
+                or value.endswith(" ") or value.startswith("- ")):
+            raise _cannot_verify(f"ambiguous legacy spelling of {key} at line {number}")
+        expected[key] = value
+    if tuple(expected) not in _CLI_FIELDS:
+        raise _cannot_verify("legacy key sequence or optional list boundaries are ambiguous")
+    if tuple(expected) == ("type", "title", "timestamp") and expected["type"] != "Index":
+        raise _cannot_verify("unrecognized legacy catalog index")
+    if "okf_version" in expected and expected["okf_version"] != "0.2":
+        raise _cannot_verify("unrecognized legacy index version")
+    if "type" in expected and expected["type"] not in OWNED_TYPES and expected["type"] != "Index":
+        raise _cannot_verify("unrecognized Core record type")
+    # The legacy CLI supplied every field in these layouts as a string.
+    # Independently decode each spelling, quoting only fields needing it.
+    for i, (key, value) in enumerate(expected.items(), 1):
+        if key == "timestamp":
+            continue
+        try:
+            decoded = yaml.safe_load("v: " + value)["v"]
+        except (yaml.YAMLError, ValueError, OverflowError):
+            decoded = None
+        if decoded != value:
+            lines[i] = lines[i].replace(": " + value, ": " + _okf_quote(value), 1)
+            changed.append(key)
+    if changed:
+        # Use current writer syntax for the verified timestamp on migration.
+        i = list(expected).index("timestamp") + 1
+        value = expected["timestamp"]
+        lines[i] = lines[i].replace(value, _okf_quote(value), 1)
+        changed.append("timestamp")
+    proposed = "\n".join(lines)
+    try:
+        actual = _load_okf_yaml(proposed)
+        matches = actual == expected and (not changed or yaml.safe_load(proposed) == expected)
+    except (yaml.YAMLError, ValueError, OverflowError):
+        matches = False
+    if not matches:
+        raise _cannot_verify("strict parse differs from the complete original string mapping")
+    return proposed, changed
+
+
+def _unicode_graph(block: str, *, normalize: bool) -> str:
+    """Include all tagged nodes, mapping entries, list order and alias references."""
+    root = yaml.compose(block, Loader=_OKFLoader)
+    if normalize:
+        pending, seen = [root], set()
+        while pending:
+            node = pending.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            if isinstance(node, yaml.MappingNode):
+                pending.extend(child for pair in node.value for child in pair)
+            elif isinstance(node, yaml.SequenceNode):
+                pending.extend(node.value)
+            elif _SURROGATE.search(node.value):
+                node.value = node.value.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+    return yaml.serialize(root, allow_unicode=True)
+
+
+def repair_frontmatter_text(text: str, *, normalized_lines: list[int] | None = None) -> tuple[str, list[str]]:
+    bounds = _frontmatter_bounds(text)
+    if bounds is None:
+        return text, []
+    if yaml is None:
+        raise FrontmatterError("PyYAML is required to verify frontmatter repairs")
+    start, end, body_start = bounds
+    source = text[start:end]
+    cli_prefix = source.startswith(("\ntype: ", "\nokf_version: "))
+    # A fence can itself have been part of an old CLI argument. Never choose
+    # between possible record boundaries using the Markdown body as evidence.
+    if cli_prefix and _FENCE.search(text, body_start) and _RAW_CLOCK.search(text, start):
+        raise _cannot_verify("multiple possible legacy closing fences")
+    if cli_prefix and _RAW_CLOCK.search(source):
+        proposed, fields = _repair_flat_cli(source)
+        return text[:start] + proposed + text[end:], fields
+
+    # Outside the proven legacy layouts, authored YAML is authoritative.
+    # Only the verified Unicode token repair may change its bytes.
+    try:
+        normalized, changed = _normalize_legacy_unicode(source)
+    except (FrontmatterError, yaml.YAMLError) as exc:
+        raise _cannot_verify(f"strict source mapping unavailable ({exc})") from exc
+    if not changed:
+        try:
+            parse_frontmatter(text, require_canonical=True)
+        except FrontmatterError as exc:
+            raise _cannot_verify(f"strict source mapping unavailable ({exc})") from exc
+        return text, []
+    new = text[:start] + normalized + text[end:]
+    parse_frontmatter(new, require_canonical=True)
+    if _unicode_graph(source, normalize=True) != _unicode_graph(normalized, normalize=False):
+        raise _cannot_verify("Unicode repair changes the complete typed YAML mapping")
+    if normalized_lines is not None:
+        normalized_lines.extend(changed)
+    return new, []
+
+
+def _legacy_value(raw: str) -> str:
+    value = raw.strip()
+    if value.startswith('"') and value.endswith('"'):
+        try:
+            decoded = json.loads(value)
+        except json.JSONDecodeError as exc:
+            if _SURROGATE_ESCAPE.search(value):
+                raise FrontmatterError("invalid Unicode escape in legacy quoted value") from exc
+        else:
+            if _SURROGATE.search(decoded):
+                raise FrontmatterError("unpaired Unicode surrogate; replace the invalid escape with the intended character")
+            return decoded
+    if value.startswith("'") and value.endswith("'"):
+        return value[1:-1].replace("''", "'")
+    return value
 
 
 def _parse_frontmatter_naive(block: str) -> dict:
@@ -82,29 +427,29 @@ def _parse_frontmatter_naive(block: str) -> dict:
             continue
         if key is not None and acc is not None and raw.startswith("  - "):
             rest = raw[4:].strip()
-            if ":" in rest:
+            if ":" in rest and not rest.startswith(('"', "'")):
                 current = {}
                 k, v = rest.split(":", 1)
-                current[k.strip()] = v.strip().strip('"').strip("'")
+                current[k.strip()] = _legacy_value(v)
                 acc.append(current)
             else:
                 current = None
-                acc.append(rest.strip('"').strip("'"))
+                acc.append(_legacy_value(rest))
             continue
         if key is not None and current is not None and raw.startswith("    "):
             if ":" in raw:
                 k, v = raw.strip().split(":", 1)
-                current[k.strip()] = v.strip().strip('"').strip("'")
+                current[k.strip()] = _legacy_value(v)
             continue
         if ":" in raw and not raw.startswith(" "):
             key = None
             acc = None
             current = None
             k, v = raw.split(":", 1)
-            val = v.strip().strip('"').strip("'")
-            if val.lower() == "true":
+            val = _legacy_value(v)
+            if v.strip().lower() == "true":
                 meta[k.strip()] = True
-            elif val.lower() == "false":
+            elif v.strip().lower() == "false":
                 meta[k.strip()] = False
             else:
                 meta[k.strip()] = val
@@ -112,25 +457,8 @@ def _parse_frontmatter_naive(block: str) -> dict:
 
 
 def dump_frontmatter(meta: dict) -> str:
-    lines = ["---"]
-    for k, v in meta.items():
-        if v is None:
-            continue
-        if isinstance(v, list):
-            lines.append(f"{k}:")
-            for item in v:
-                if isinstance(item, dict):
-                    lines.append(f"  - target: {item.get('target', '')}")
-                    if item.get("rel"):
-                        lines.append(f"    rel: {item['rel']}")
-                else:
-                    lines.append(f"  - {item}")
-        elif isinstance(v, bool):
-            lines.append(f"{k}: {'true' if v else 'false'}")
-        else:
-            lines.append(f"{k}: {v}")
-    lines.append("---")
-    return "\n".join(lines) + "\n"
+    """Quote every scalar that YAML would misread (see okf_v03.yaml_scalar)."""
+    return _okf_dump_frontmatter(meta)
 
 
 def resolve_bundle(raw: str | None) -> Path:
@@ -280,12 +608,51 @@ def cmd_write(args) -> int:
     return 0
 
 
+def _bundle_markdown(bundle: Path):
+    """Visible Markdown inside the bundle, including indexes and logs (OKF §3.2)."""
+    root = bundle.resolve()
+    if not root.is_dir():
+        raise OSError(f"bundle is not a directory: {bundle}")
+
+    def raise_walk_error(error: OSError):
+        raise error
+
+    for directory, dirs, files in os.walk(bundle, onerror=raise_walk_error):
+        dirs[:] = sorted(name for name in dirs if not name.startswith("."))
+        for name in sorted(files):
+            if name.startswith(".") or not name.endswith(".md"):
+                continue
+            path = Path(directory) / name
+            try:
+                target = path.resolve()
+            except RuntimeError as exc:
+                raise OSError(f"cannot resolve bundle path {path}: {exc}") from exc
+            if not target.is_relative_to(root) or any(p.startswith(".") for p in target.relative_to(root).parts):
+                continue
+            if not path.is_file():
+                raise OSError(f"bundle Markdown is not a readable regular file: {path}")
+            yield path
+
+
+def _preflight_files(bundle: Path) -> list[Path]:
+    paths = list(_bundle_markdown(bundle))
+    if not paths:
+        raise OSError(f"bundle contains no visible Markdown files: {bundle}")
+    if yaml is None:
+        raise FrontmatterError("PyYAML is required to validate or repair bundle frontmatter")
+    return paths
+
+
 def iter_concepts(bundle: Path):
-    for p in bundle.rglob("*.md"):
+    for p in _bundle_markdown(bundle):
         if p.name in {"index.md", "log.md"}:
             continue
-        text = p.read_text(encoding="utf-8")
-        meta, body = parse_frontmatter(text)
+        try:
+            meta, body = parse_frontmatter(p.read_text(encoding="utf-8"))
+        except UnicodeDecodeError as exc:
+            raise FrontmatterError(f"{p}: could not read UTF-8 Markdown: {exc}") from exc
+        except FrontmatterError as exc:
+            raise FrontmatterError(f"{p}: {exc}") from exc
         if not meta.get("type"):
             continue
         rel = "/" + str(p.relative_to(bundle)).replace("\\", "/")
@@ -305,19 +672,60 @@ def cmd_validate(args) -> int:
     bundle = Path(args.bundle or os.environ.get("SECOND_BRAIN_ROOT") or "knowledge")
     errors = []
     seen = []
-    for c in iter_concepts(bundle):
-        seen.append(c["path"])
-        for req in ("type", "title"):
-            if not c["meta"].get(req):
-                errors.append(f"{c['path']}: missing {req}")
-        for link in c["meta"].get("links") or []:
+    for p in _preflight_files(bundle):
+        rel = "/" + p.relative_to(bundle).as_posix()
+        try:
+            meta, _ = parse_frontmatter(p.read_text(encoding="utf-8"), require_canonical=True)
+        except FrontmatterError as exc:
+            errors.append(f"{rel}: {exc} ({frontmatter_hint()})")
+            continue
+        except (UnicodeDecodeError, OSError) as exc:
+            errors.append(f"{rel}: could not read UTF-8 Markdown: {exc}")
+            continue
+        if p.name in {"index.md", "log.md"} or not meta.get("type"):
+            continue
+        seen.append(rel)
+        if not meta.get("title"):
+            errors.append(f"{rel}: missing title")
+        for link in meta.get("links") or []:
             if isinstance(link, dict):
-                target = link.get("target", "")
-                if target.startswith("/") and not (bundle / target.lstrip("/")).exists():
-                    errors.append(f"{c['path']}: broken link {target}")
+                target = link.get("target")
+                if isinstance(target, str) and target.startswith("/") and not (bundle / target.lstrip("/")).exists():
+                    errors.append(f"{rel}: broken link {target}")
     result = {"ok": len(errors) == 0, "concepts": len(seen), "errors": errors}
     print(json.dumps(result, indent=2))
     return 0 if result["ok"] else 1
+
+
+def cmd_repair_frontmatter(args) -> int:
+    """Preview or apply verified repairs and report files requiring a decision."""
+    bundle = Path(args.bundle or os.environ.get("SECOND_BRAIN_ROOT") or "knowledge")
+    repaired, unrepaired = [], []
+    for p in _preflight_files(bundle):
+        rel = "/" + p.relative_to(bundle).as_posix()
+        try:
+            text = p.read_bytes().decode("utf-8")
+        except (UnicodeDecodeError, OSError) as exc:
+            unrepaired.append({"path": rel, "error": f"could not read UTF-8 Markdown: {exc}"})
+            continue
+        normalized_lines = []
+        try:
+            new, keys = repair_frontmatter_text(text, normalized_lines=normalized_lines)
+            parse_frontmatter(new, require_canonical=True)
+            if new == text:
+                continue
+            if not args.dry_run:
+                p.write_bytes(new.encode("utf-8"))
+        except (FrontmatterError, OSError) as exc:
+            unrepaired.append({"path": rel, "error": str(exc)})
+            continue
+        entry = {"path": rel, "quoted": keys}
+        if normalized_lines:
+            entry["normalized_unicode_lines"] = normalized_lines
+        repaired.append(entry)
+    print(json.dumps({"ok": not unrepaired, "dry_run": bool(args.dry_run), "repaired": repaired,
+                      "unrepaired": unrepaired}, indent=2))
+    return 0 if not unrepaired else 1
 
 
 def estimate_tokens(text: str) -> int:
@@ -572,9 +980,27 @@ def main():
         help="Print compact card-friendly markdown. Bodies off. Fail-closed budget.",
     )
 
+    r = sub.add_parser("repair-frontmatter", help="Recover legacy string values and report ambiguous frontmatter")
+    r.add_argument("--bundle", default="")
+    r.add_argument("--dry-run", action="store_true")
+
     args = p.parse_args()
-    fn = {"init-bundle": cmd_init, "write": cmd_write, "validate": cmd_validate, "pack": cmd_pack}[args.cmd]
-    return fn(args)
+    fn = {
+        "init-bundle": cmd_init,
+        "write": cmd_write,
+        "validate": cmd_validate,
+        "pack": cmd_pack,
+        "repair-frontmatter": cmd_repair_frontmatter,
+    }[args.cmd]
+    try:
+        return fn(args)
+    except OSError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
+    except FrontmatterError as exc:
+        print(json.dumps({"ok": False, "error": "invalid frontmatter", "detail": str(exc),
+                          "hint": frontmatter_hint()}))
+        return 2
 
 
 if __name__ == "__main__":

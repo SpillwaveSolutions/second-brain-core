@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+- YAML-safe frontmatter (planning-board#363, OKF v0.3 section 4). Writers
+  quote every value that a YAML parser would misread, such as
+  `Grok Bot: X`, a leading dash, `yes`, or `0.2`. The rule lives in
+  `scripts/okf_v03.py`; `tests/test_okf_v03.py` holds the cases every
+  ContentPack copy must pass. Lists of mappings keep every key.
+- Invalid frontmatter is an error, not a silent fallback. `validate` names
+  the file and line; `pack` and recall stop with a hint. The hand-written
+  parser stays only for `sbc_common.py repair-frontmatter`, which quotes the
+  breaking values and changes nothing else (`--dry-run` to preview).
+- Upgrade note: run `repair-frontmatter --bundle <bundle>` on an existing
+  bundle before or with this release. The post-edit hook validates the
+  whole bundle, so an unrepaired file blocks writes until it is fixed.
+- sample-knowledge: the four `author: Grok Bot: Second Brain Core` values
+  are quoted.
+
+
 ## 0.3.8
 
 - Query-time retrieval contract: `docs/RETRIEVAL.md` plus parent skill
