@@ -1804,5 +1804,96 @@ class TestCouncilRound9Bundle(unittest.TestCase):
         self.assertEqual(self.files[0].stat().st_mode & 0o777, 0o600)
 
 
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound10(unittest.TestCase):
+    """Tech Council round 10 on 445e6f2: one test per confirmed repro."""
+
+    def migrate(self, text, rel="/concepts/a.md"):
+        return m.migrate_text(rel, text, ctx())[0]
+
+    def test_f3_non_ascii_indent_after_an_entry_is_held(self):
+        body = "# Log\n\n- 2026-01-01T01:00:00Z: a\n\n\u00a0para\n- 2026-01-01T02:00:00Z: b\n"
+        with self.assertRaisesRegex(m.Held, "undated text"):
+            self.migrate(body, rel="/log.md")
+
+    def test_f3_tab_continuation_stays_with_its_entry(self):
+        out = self.migrate("# Log\n\n- 2026-01-01: a\n\tmore\n- 2026-01-02: b\n", rel="/log.md")
+        self.assertIn("- 2026-01-01: a\n\tmore\n", out)
+
+    def test_f5_line_path_comment_keeps_trailing_spaces(self):
+        self.assertEqual(m.comment_lines("a: b: c\n# note  \n"), ["# note  "])
+
+    def test_f9_zero_title_is_a_heading(self):
+        out = self.migrate("---\ntype: Log\ntitle: 0\n---\n\n- 2026-01-01: a\n", rel="/log.md")
+        self.assertTrue(out.startswith("# 0\n"))
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound10Bundle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.bundle = self.tmp / "knowledge"
+        (self.bundle / "concepts").mkdir(parents=True)
+        (self.bundle / "index.md").write_text("# B\n")
+        self.legacy = '---\ntype: Concept\ntitle: {t}\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: Grok Bot: X\n---\n\n# x\n'
+        self.files = []
+        for name in ("a.md", "b.md"):
+            f = self.bundle / "concepts" / name
+            f.write_text(self.legacy.format(t=name[0]))
+            self.files.append(f)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def originals(self):
+        return [self.legacy.format(t=t) for t in "ab"]
+
+    def test_f1_rewrite_that_breaks_recall_is_rolled_back(self):
+        real = m._recall_probe
+        calls = []
+
+        def probe(bundle, concepts=None):
+            calls.append(1)
+            return None if len(calls) == 1 else "TypeError: broken by the rewrite"
+        with mock.patch.object(m, "_recall_probe", probe):
+            report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertTrue(report["retrieval_check"]["recall_broken_by_rewrite"])
+        self.assertTrue(report["rollback"])
+        self.assertEqual([f.read_text() for f in self.files], self.originals())
+        self.assertFalse((self.bundle / m.JOURNAL).exists())
+        self.assertIs(real, m._recall_probe)
+
+    def test_f1_recall_that_already_failed_does_not_roll_back(self):
+        with mock.patch.object(m, "_recall_probe", return_value="FrontmatterError: legacy"):
+            report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertTrue(report["applied"])
+        self.assertFalse(report["retrieval_check"]["recall_ready"])
+
+    def test_f7_missing_progress_still_restores_migrated_files(self):
+        def die(path, when):
+            if when == "after" and path == self.files[1]:
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            m.run(self.bundle, apply=True, now=NOW, fault=die)
+        (self.bundle / m.JOURNAL / "progress").unlink()
+        result = m.recover(self.bundle)
+        self.assertEqual(len(result["restored"]), 2)
+        self.assertEqual([f.read_text() for f in self.files], self.originals())
+
+    def test_f12_recover_never_writes_through_a_new_symlink(self):
+        def die(path, when):
+            if when == "after" and path == self.files[1]:
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            m.run(self.bundle, apply=True, now=NOW, fault=die)
+        elsewhere = self.tmp / "elsewhere"
+        os.rename(self.bundle / "concepts", elsewhere)
+        (self.bundle / "concepts").symlink_to(elsewhere, target_is_directory=True)
+        result = m.recover(self.bundle)
+        self.assertEqual(result["restored"], [])
+        self.assertTrue(all("symbolic link" in r["reason"] for r in result["refused"]))
+        self.assertTrue((self.bundle / m.JOURNAL).exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -44,7 +44,7 @@ def now_iso() -> str:
 
 
 def slugify(title: str) -> str:
-    s = title.lower().strip()
+    s = str(title).lower().strip()  # number titles (#363 F10)
     s = re.sub(r"[^a-z0-9]+", "-", s)
     return s.strip("-") or "untitled"
 
@@ -599,6 +599,16 @@ def carry_trust(dest: Path, meta: dict, body: str, author: str) -> dict:
             meta["verified"] = value
         elif str(key).startswith("x-") and key not in meta:
             meta[key] = value
+    legacy_verified = previous.get("verified")
+    if legacy_verified is not None and not isinstance(legacy_verified, list):
+        # true, or a note: never dropped by a rewrite (#363 round 10 F2).
+        legacy = dict(meta.get("x-sbc-legacy") or {})
+        if legacy.get("verified", legacy_verified) != legacy_verified:
+            raise ValueError("verified holds a legacy value that x-sbc-legacy cannot also keep")
+        legacy["verified"] = legacy_verified
+        meta["x-sbc-legacy"] = legacy
+        if not isinstance(meta.get("verified"), list):
+            meta.pop("verified", None)
     return meta
 
 
@@ -1099,7 +1109,7 @@ def cmd_pack(args) -> int:
         matches = [
             p
             for p, c in concepts.items()
-            if c["meta"].get("title", "").lower() == root.lower()
+            if str(c["meta"].get("title") or "").lower() == root.lower()  # number titles (#363 F10)
             or p.endswith("/" + root + ".md")
             or p.endswith(root + ".md")
         ]
