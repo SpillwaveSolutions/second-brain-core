@@ -608,7 +608,11 @@ def carry_trust(dest: Path, meta: dict, body: str, author: str) -> dict:
             if previous.get(key) not in (None, "") and key not in meta:
                 keep[key] = previous[key]
     if keep:
-        legacy = dict(meta.get("x-sbc-legacy") or {})
+        existing = meta.get("x-sbc-legacy")
+        if existing is not None and not isinstance(existing, dict):
+            # Never drop or reshape a value someone else put there (round 12 F3).
+            raise ValueError("x-sbc-legacy is not a mapping; fix it by hand before writing")
+        legacy = dict(existing or {})
         for key, value in keep.items():
             old = legacy.get(key, value)
             if type(old) is not type(value) or old != value:  # true is not 1 (round 11 L2)
@@ -691,7 +695,7 @@ def cmd_verify(args) -> int:
         print(json.dumps({"ok": False, "error": "path is outside the bundle"}))  # round 11 M4
         return 1
     meta, body = parse_frontmatter(dest.read_text(encoding="utf-8"))
-    if any(v is None for v in meta.values()):
+    if any(v is None for k, v in meta.items() if k != "verified"):  # verified: null is no review yet (round 12 F2)
         # The writer drops null keys; okf_migrate keeps them under x-sbc-legacy (round 11 M3).
         print(json.dumps({"ok": False, "error": "frontmatter has null keys the writer would drop",
                           "hint": "run okf_migrate.py apply first"}))
@@ -846,6 +850,8 @@ def cmd_write(args) -> int:
         body, _ = mirror_body(body, meta["links"])
     try:
         meta = carry_trust(dest, meta, body, author)
+    except FrontmatterError:
+        raise  # keeps the repair hint and exit 2 (round 12 F1)
     except ValueError as exc:  # round 11 L1: no traceback, nothing written
         print(json.dumps({"ok": False, "error": str(exc)}))
         return 1
@@ -944,7 +950,7 @@ def cmd_validate(args) -> int:
         if p.name in {"index.md", "log.md"} or not meta.get("type"):
             continue
         seen.append(rel)
-        if not meta.get("title"):
+        if meta.get("title") in (None, ""):  # a title of 0 is a title (round 12 F8)
             errors.append(f"{rel}: missing title")
         for link in meta.get("links") or []:
             if isinstance(link, dict):
@@ -1027,7 +1033,7 @@ def render_pack_summary(
     """Compact card-friendly markdown. Bodies off for every node."""
     seed = concepts[root]
     seed_type = seed["meta"].get("type") or "Concept"
-    seed_title = seed["meta"].get("title") or root
+    seed_title = root if seed["meta"].get("title") in (None, "") else seed["meta"]["title"]
     lines = [
         "## Pack summary",
         f"- Seed: `{root}` (`{seed_type}`) - {seed_title}",
@@ -1043,7 +1049,7 @@ def render_pack_summary(
     else:
         for path in leads:
             c = concepts[path]
-            title = c["meta"].get("title") or path
+            title = path if c["meta"].get("title") in (None, "") else c["meta"]["title"]
             typ = c["meta"].get("type") or "Concept"
             why = _one_line(c["meta"].get("description")) or typ
             lines.append(f"  - {title} · {typ} · `{path}` · {why}")
