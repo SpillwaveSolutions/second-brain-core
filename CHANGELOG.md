@@ -25,6 +25,18 @@
   `rank` and the signals used. Shared module `scripts/okf_rank.py`. It is
   promoted to the default only after the retrieval lab measures a gain on
   the #315 KPIs.
+- Migration hardening from the Tech Council review of 7b06b7d (#363).
+  Spelling checks run under `--writer brain` too, and the flag now holds
+  lists whose boundaries it cannot prove. Held, never guessed: non-string
+  and colliding keys, anchors and aliases, symlinks, BOM files, escaped
+  surrogates, flow values the line reader kept as text, comments on index
+  and log pages, duplicate added lines, impossible log dates, and trust
+  fields that are not dated `{by, at}` events. Every output passes the
+  canonical reader. A lock serialises `apply` and `recover`; `recover`
+  keeps a journal whose manifest is missing after progress and removes only
+  its own temp files; a journal write error leaves nothing behind; `detect`
+  exits 10 only when files would change. Dead layout code removed.
+  `append_log` matches the day heading as a whole line.
 - Migration hardening from Codex's re-review (planning-board #363,
   issuecomment-7497982663). A plain value whose spelling the rewrite would
   change (`007`, `0x1F`, `yes`) is held instead of retyped. Index and log
