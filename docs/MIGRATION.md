@@ -23,14 +23,16 @@ python3 scripts/okf_migrate.py recover --bundle knowledge  # only after an inter
 3. The real Core readers then run over the whole bundle and the result is
    compared with what the legacy reader saw (`retrieval_check`).
 4. On any error, or any retrieval difference, every file is restored from
-   the journal and the report carries `rollback`. On success the journal is
-   removed.
+   the journal and the report carries `rollback`. On success a `committed`
+   marker is written, then the journal is removed. If cleanup is cut short,
+   `recover` sees the marker and only finishes removing the journal.
 
 If the process is killed mid-run, the journal stays. `apply` refuses to run
 over it (exit 4). `recover` looks only at files the run had started to
 replace. It restores a file only if it still holds the migrated bytes and
 its backup matches the manifest checksum; anything else is refused and the
-journal is kept. A run killed before the manifest was published replaced
+journal is kept. A leftover temp file is deleted only when its bytes are
+the run's new bytes; any other file at that name is left alone. A run killed before the manifest was published replaced
 nothing, so `recover` just removes the partial journal. A second `apply`
 changes nothing, and still reports `retrieval_check.recall_ready`. One
 `apply` or `recover` runs per bundle at a time (`.okf-migrate.lock`), and
@@ -56,7 +58,9 @@ The value a writer was given decides, not what a reader made of it. The
 tests use the writers' typed inputs as the oracle, never the migration's
 own reader.
 
-- **Old Core CLI records.** The b7fe2d6 CLI wrote `f"{key}: {value}"` with
+- **Old Core CLI records** need the `yaml` step. With `--steps` that leaves
+  it out, a CLI record whose strings the repair would quote is held.
+- **Old Core CLI layout.** The b7fe2d6 CLI wrote `f"{key}: {value}"` with
   no quoting, so `title: 007` was the string "007" and `title: null` the
   string "null". Any record in that layout (starts with `type:` or
   `okf_version:`, bare UTC clock) goes through Core's verified repair
@@ -67,7 +71,7 @@ own reader.
 - **Other authored YAML** is authoritative, as long as rewriting it keeps
   every plain value's spelling. A plain `007`, `0x1F` or `yes` would come
   back as `7`, `31` or `true`; the writer may have been given the string, so
-  the record is held. When YAML fails, the line parser the old readers fell
+  the record is held. `~`, `Null` and `NULL` count as spellings too. When YAML fails, the line parser the old readers fell
   back to is used, which is how `author: Grok Bot: Articles` was read.
 
 ## Nothing is lost

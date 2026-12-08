@@ -51,6 +51,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as _dt
+import glob
 import hashlib
 import json
 import os
@@ -109,14 +110,9 @@ def split_frontmatter(text: str) -> tuple[str | None, str]:
         return None, text
     closing = _CLOSE.search(text, opening.end())
     if not closing:
-        # The old readers split at the first "---" anywhere. Accept that split
-        # only when it ends a line, as in "rel: related_to---".
-        glued = re.compile(r"\S---[ \t]*\r?$", re.M).search(text, opening.end())
-        if not glued or "---" in text[opening.end():glued.start() + 1]:
-            raise Held("frontmatter is missing its closing --- line")
-        block = text[opening.end():glued.start() + 1] + "\n"
-        body = text[glued.end():].lstrip("\r\n")
-        return block, body
+        # The old readers split at the first "---" anywhere, but "title:
+        # abc---" may be a value ending in dashes (Tech Council O3). Hold it.
+        raise Held("frontmatter is missing its closing --- line")
     body = text[closing.end():]
     if body.startswith("\r\n"):
         body = body[2:]
@@ -318,6 +314,9 @@ def step_trust(meta: dict, legacy: dict, ctx: dict) -> list[str]:
     if verified is True and stamp not in (None, "") and not stamp_ok and not isinstance(generated, dict):
         raise Held("verified: true but the timestamp is not a valid date, so the event cannot be dated")
     if not isinstance(generated, dict) and author not in (None, "") and stamp not in (None, ""):
+        if isinstance(generated, bool):
+            if not isinstance(author, str) or not stamp_ok:
+                raise Held("generated is a flag and author or timestamp cannot build an event")  # O1
         if not isinstance(author, str):
             notes.append("author is not text: author and timestamp left in place")
         elif not stamp_ok:
@@ -487,6 +486,8 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
     for line in lines[k:]:
         heading = re.match(r"^## +(\d{4}-\d{2}-\d{2})\s*$", line)
         if heading:
+            if heading.group(1) in [d.strip()[3:].strip() for d in dropped]:
+                raise Held(f"log repeats the heading {heading.group(1)}")  # C3
             section_date = heading.group(1)
             if not _valid_moment(section_date):
                 raise Held(f"log heading is not a real date: {section_date}")
@@ -497,6 +498,8 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
         entry = _LOG_ENTRY.match(line)
         if entry and not _valid_moment(entry.group(1)):
             raise Held(f"log entry date is not a real date: {entry.group(1)}")
+        if entry and section_date and entry.group(1)[:10] != section_date:
+            raise Held(f"log entry {entry.group(1)[:10]} sits under the heading {section_date}")  # C3
         if entry:
             entries.append((entry.group(1), entry.group(1) + entry.group(2), [line]))
         elif section_date and (not entries or entries[-1][0] != section_date) and line.strip():
@@ -524,24 +527,28 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
     pre = "\n".join(preamble).strip("\n")
     if pre:
         out += [pre, ""]
+    original = {d.strip() for d in dropped}
     for date in sorted(by_date, reverse=True):
         out += [f"## {date}", ""]
-        added.append(f"## {date}")
+        if f"## {date}" not in original:
+            added.append(f"## {date}")  # only headings the step made up (C3)
         for block in by_date[date]:
             out += [ln for ln in block if ln.strip() or len(block) > 1]
             while out and not out[-1].strip():
                 out.pop()
         out.append("")
     text = "\n".join(out).rstrip("\n") + "\n"
-    return text, added, dropped, _leftover(meta, text)
+    # Every original heading is written again (N3), so none is dropped.
+    return text, added, [], _leftover(meta, text)
 
 
 # ---------------------------------------------------------------- one file
 
-def _flatten(value, prefix=""):
+def _flatten(value, prefix=()):
+    """(key path tuple, JSON) pairs; tuples keep a key "a.b" apart from a, b (O5)."""
     if isinstance(value, dict):
         for k, v in value.items():
-            yield from _flatten(v, f"{prefix}.{k}" if prefix else str(k))
+            yield from _flatten(v, prefix + (str(k),))
     else:
         yield prefix, json.dumps(value, sort_keys=True, default=str)
 
@@ -590,7 +597,11 @@ def lost_spellings(block: str) -> list[tuple[tuple, str]]:
             for n, v in enumerate(node.value):
                 walk(v, path + (n,))
         elif isinstance(node, yaml.ScalarNode) and node.style is None:
-            if node.tag in ("tag:yaml.org,2002:str", "tag:yaml.org,2002:null"):
+            if node.tag == "tag:yaml.org,2002:str":
+                return
+            if node.tag == "tag:yaml.org,2002:null":
+                if node.value not in ("", "null"):  # ~, Null, NULL (Tech Council C5)
+                    out.append((path, node.value))
                 return
             value = strict_read(f"v: {node.value}")["v"]
             if dump_frontmatter({"v": value}) != f"---\nv: {node.value}\n---\n":
@@ -664,39 +675,58 @@ def _show(path: tuple) -> str:
 
 
 def _check_line_values(meta: dict, block: str) -> None:
-    """The line reader only knows strings, booleans and flat lists of them.
+    """The old line reader kept text; a rewrite must not change any value.
 
-    A flow value such as ``[true, {x: "y"}]`` stays one string to that
-    reader, which a strict reader would call a list (Tech Council B1).
+    Held (Tech Council B1, round 2, C4):
+    * flow collections such as ``[true]``, which that reader kept as text;
+    * an unquoted value YAML would type or read differently (``42``,
+      ``null``, ``&a foo``); top-level ``true``/``false`` are the one
+      exception, since every old reader returned booleans for them;
+    * booleans inside lists or link maps;
+    * a quoted value whose YAML reading differs from what the line reader
+      decoded (``"a" # note``, ``'a': 'b'``, ``"\\x41"``).
     """
-    def flat(v):
-        return isinstance(v, (str, bool))
-    # An unquoted value the old line reader kept as text but YAML would type
-    # (42, 3.5, null) or read differently (&a foo) is retyped by a rewrite.
     for number, line in enumerate(block.splitlines(), 1):
-        m = re.match(r"^\s*(?:-\s+)?(?:[A-Za-z_][\w.-]*:\s+)?(.*)$", line)
-        raw = (m.group(1) if m else "").strip()
-        if not raw or raw[0] in "\"'#" or raw in ("true", "false") or line.strip().startswith("#"):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
             continue
-        if re.match(r"^[A-Za-z_][\w.-]*:\s*$", line.strip()):
+        nested = line[:1] in (" ", "\t", "-")
+        m = re.match(r"^\s*(?:-\s+)?(?:[A-Za-z_][\w.-]*:(?:\s+|$))?(.*)$", line)
+        raw = (m.group(1) if m else "").strip()
+        if not raw:
+            continue
+        if raw[:1] in "[{":
+            raise Held(f"legacy line {number}: a flow collection the old line reader kept as text")
+        decoded = _decode(raw)
+        if isinstance(decoded, bool):
+            if nested:
+                raise Held(f"legacy line {number}: a boolean inside a list the old reader typed")
             continue
         try:
-            seen = yaml.load(f"v: {raw}", Loader=StrictLoader)
+            seen = yaml.safe_load(f"v: {raw}")
         except yaml.YAMLError:
+            if raw[:1] in "\"'":
+                raise Held(f"legacy line {number}: a quoted value YAML cannot read the same way") from None
             continue  # YAML cannot read it at all: the line reader's text is the only reading
-        if not (isinstance(seen, dict) and seen.get("v") == raw):
+        if not (isinstance(seen, dict) and seen.get("v") == decoded):
             raise Held(f"legacy line {number}: YAML would read {raw[:30]!r} as something else")
-    for key, value in meta.items():
-        if isinstance(value, str) and value[:1] in "[{" and value[-1:] in "]}":
-            raise Held(f"{key} is a flow collection the old line reader kept as text")
-        if isinstance(value, list) and not all(
-                flat(v) or (isinstance(v, dict) and all(flat(x) for x in v.values())) for v in value):
-            raise Held(f"{key} holds a value the old line reader did not type")
 
 
 def _no_block_scalar_comments(block: str) -> None:
-    """``title: | # note``: PyYAML drops that comment (Tech Council N5)."""
-    if re.search(r"^[^#\n]*:\s*[|>][-+0-9]*[ \t]+#", block, re.M):
+    """A comment on a block scalar header (``| # note``) is dropped by PyYAML
+    (Tech Council N5, C1). Any ``|`` or ``>`` scalar whose header line carries
+    a ``#`` is held, wherever it sits (key, list item, after a tag)."""
+    try:
+        tokens = list(yaml.scan(block, Loader=StrictLoader))
+    except yaml.YAMLError:
+        tokens = []
+    lines = block.splitlines()
+    for tok in tokens:
+        if isinstance(tok, yaml.ScalarToken) and tok.style in ("|", ">"):
+            rest = lines[tok.start_mark.line][tok.start_mark.column:]
+            if re.match(r"^[|>][-+0-9]*[ \t]+#", rest):
+                raise Held("a block scalar header carries a comment")
+    if not tokens and re.search(r"(?:^|[\s:-])[|>][-+0-9]*[ \t]+#", block, re.M):
         raise Held("a block scalar header carries a comment")
 
 
@@ -749,7 +779,10 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
             record["repaired"] = repaired
             record["notes"].append("old CLI strings quoted by the verified Core repair")
     elif _is_cli_record(block, text):
-        core_gate(text, block, body)  # hold ambiguous records even when yaml is skipped
+        repaired_text, _, _ = core_gate(text, block, body)  # holds ambiguous records
+        if repaired_text != text:
+            # The old CLI's strings need the yaml step to keep their meaning (C2).
+            raise Held("old CLI record needs the yaml step, which was not selected")
 
     old, method = legacy_read(block)
     record["read"] = method
@@ -843,6 +876,12 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
         clean = {k: v for k, v in old.items() if v is not None}
         needs_yaml = strict_read(dump_frontmatter(clean)[4:-4]) != clean
     if not record["steps"] and not (needs_yaml and "yaml" in steps) and not nulls:
+        try:
+            sbc.parse_frontmatter(source, require_canonical=True)
+        except sbc.FrontmatterError as exc:
+            # Left as it is, but reported: recall's canonical reader rejects it (O1).
+            raise Held(f"unchanged file fails the canonical reader: {str(exc)[:80]}") from exc
+        _check_shapes(old)
         return source, record
     if needs_yaml and "yaml" not in record["steps"]:
         record["steps"].insert(0, "yaml")
@@ -875,7 +914,7 @@ def _check_lossless(old: dict, new: dict) -> None:
     # Whatever x-sbc-legacy held before must still be there, unchanged.
     for path, encoded in _flatten(old.get(LEGACY_KEY) or {}):
         if saved.get(path) != encoded:
-            raise Held(f"{LEGACY_KEY}.{path} would change")
+            raise Held(f"{LEGACY_KEY}.{_show(path)} would change")
     nulls = (new.get(LEGACY_KEY) or {}).get("null_keys") or []
     for key, value in old.items():
         if key == LEGACY_KEY:
@@ -889,17 +928,17 @@ def _check_lossless(old: dict, new: dict) -> None:
             if kept.get(path) == encoded or saved.get(path) == encoded:
                 continue
             # Moved verbatim into the v0.3 trust shapes.
-            if key == "timestamp" and kept.get("generated.at") == encoded:
+            if key == "timestamp" and kept.get(("generated", "at")) == encoded:
                 continue
-            if key == "author" and kept.get("generated.by") == encoded:
+            if key == "author" and kept.get(("generated", "by")) == encoded:
                 continue
             # #369 adds the transition key to each edge; the edges are the same.
             if key == "links" and same_edges(value, new.get("links")):
                 continue
             # #366 keeps the old status word verbatim under the plugin's x- key.
-            if key == "status" and encoded in (kept.get(RECORD_KEY), kept.get(REVIEW_KEY)):
+            if key == "status" and encoded in (kept.get((RECORD_KEY,)), kept.get((REVIEW_KEY,))):
                 continue
-            raise Held(f"legacy value for {path} would be lost")
+            raise Held(f"legacy value for {_show(path)} would be lost")
 
 
 def _check_body(before: str, after: str, added: list[str], dropped: list[str]) -> None:
@@ -943,8 +982,18 @@ def _tmp_name(path: Path, pid: int) -> str:
 def _write_atomic(path: Path, data: bytes, mode: int) -> None:
     """Replace one file. Keeps its permission bits; never widens them."""
     # A short name: the original may already sit at the file-name length limit.
-    tmp = path.with_name(_tmp_name(path, os.getpid()))
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    # A file already at that name is never ours to remove (recover keeps a temp
+    # whose bytes it cannot account for, and pids are reused), so step aside.
+    base = _tmp_name(path, os.getpid())
+    for attempt in range(100):
+        tmp = path.with_name(base if attempt == 0 else f"{base[:-4]}-{attempt}.tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise Held(f"no free temp name beside {path.name}")
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
@@ -977,14 +1026,10 @@ def bundle_lock(bundle: Path):
 
 
 def _fsync_dir(path: Path) -> None:
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return
+    """Make directory entries durable. Errors are raised, never swallowed (C6)."""
+    fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
-    except OSError:
-        pass
     finally:
         os.close(fd)
 
@@ -1029,10 +1074,13 @@ def _journal_open(bundle: Path, plans: list) -> Path:
 
 def _mark_started(journal: Path, n: int) -> None:
     """Record that file n is about to be replaced (before the replace)."""
+    new = not (journal / "progress").exists()
     with open(journal / "progress", "a", encoding="utf-8") as fh:
         fh.write(f"{n}\n")
         fh.flush()
         os.fsync(fh.fileno())
+    if new:
+        _fsync_dir(journal)  # the progress entry itself must survive a power cut (C6)
 
 
 def recover(bundle: Path) -> dict:
@@ -1046,6 +1094,9 @@ def recover(bundle: Path) -> dict:
     if not journal.exists():
         return {"journal": False, "restored": [], "refused": []}
     manifest = journal / "manifest.json"
+    if (journal / "committed").exists():
+        shutil.rmtree(journal)  # the run finished; only its cleanup was cut short
+        return {"journal": True, "committed": True, "restored": [], "refused": []}
     if not manifest.exists():
         if (journal / "progress").exists():
             # Files were replaced but the manifest is gone: keep everything (L2).
@@ -1058,7 +1109,10 @@ def recover(bundle: Path) -> dict:
     # Remove only the temp files this run could have made (N12).
     for entry in data["files"]:
         path = bundle / entry["path"].lstrip("/")
-        path.with_name(_tmp_name(path, data.get("pid", -1))).unlink(missing_ok=True)
+        base = _tmp_name(path, data.get("pid", -1))
+        for tmp in [path.with_name(base), *path.parent.glob(glob.escape(base[:-4]) + "-*.tmp")]:
+            if tmp.is_file() and not tmp.is_symlink() and _sha(tmp.read_bytes()) == entry["new"]:
+                tmp.unlink()  # only a temp file with this run's exact bytes (O4)
     progress = journal / "progress"
     started = set()
     if progress.exists():
@@ -1201,6 +1255,10 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
     if not check["ok"]:
         report["rollback"] = recover(bundle)
         return report
+    # Publish "committed" before the backups go, so an interrupted cleanup
+    # is finished by recover, never rolled back half way (O2).
+    _write_private(journal / "committed", b"ok\n")
+    _fsync_dir(journal)
     shutil.rmtree(journal)
     report["applied"] = True
     return report
