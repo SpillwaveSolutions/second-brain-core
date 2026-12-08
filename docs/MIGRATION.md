@@ -32,7 +32,7 @@ python3 scripts/okf_migrate.py recover --bundle knowledge  # only after an inter
    tombstone that holds anything this tool does not write; it stops instead.
    If the `committed` marker cannot be written, the run rolls back. Once
    it is written, the run counts as applied; a later cleanup failure only
-   adds a warning to run `recover`, which finishes the cleanup.
+   adds a warning to run `recover`, which finishes the cleanup (exit 3).
 
 If the process is killed mid-run, the journal stays. `apply` refuses to run
 over it (exit 4). `recover` looks only at files the run had started to
