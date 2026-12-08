@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-pass OKF v0.2 to v0.3 bundle migration (planning-board #363, #364, #365).
+"""One-pass OKF v0.2 to v0.3 bundle migration (planning-board #363, #364, #365, #369).
 
 Walks a bundle recursively and converts every legacy file in one pass:
 
@@ -11,6 +11,10 @@ Walks a bundle recursively and converts every legacy file in one pass:
 * ``trust`` (#365) moves ``timestamp``, ``author`` and boolean
   ``generated``/``verified`` to OKF v0.3 ``generated: {by, at}`` and
   ``verified: [{by, at}]``.
+* ``edges`` (#369) writes each ``links`` entry with both ``target`` and
+  ``to`` for one release, and adds a plain body link under ``## Related``
+  for every in-bundle edge the body does not link yet. Existing text is
+  never changed; only lines are added.
 
 No step waits on a person. Every rewritten file passes two automatic checks
 before it is written:
@@ -64,12 +68,13 @@ except ImportError:  # pragma: no cover - reported by main()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from okf_v03 import dump_frontmatter  # noqa: E402
+from okf_edges import EdgeConflict, mirror_body, same_edges, transition_links  # noqa: E402
 
 import sbc_common as sbc  # noqa: E402
 
 MIGRATION_ACTOR = "okf-migrate/0.3"
 LEGACY_KEY = "x-sbc-legacy"
-STEPS = ("yaml", "index", "log", "trust")
+STEPS = ("yaml", "index", "log", "trust", "edges")
 JOURNAL = ".okf-migrate-journal"
 TOMBSTONE = ".okf-migrate-journal.done"
 _OWN_COMMENT = re.compile(r"^<!-- x-sbc-legacy: \{.*\} -->$")  # the line this tool writes
@@ -918,6 +923,20 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
             k: v for k, v in old.items() if k != LEGACY_KEY and v is not None
         } or {k: v for k, v in legacy.items() if k != "null_keys"} != before_legacy:
             record["steps"].append("trust")
+    added_body: list[str] = []
+    if "edges" in steps and isinstance(meta.get("links"), list):
+        # #369: target and to both set for one release; every in-bundle edge
+        # also reachable through a body link for OKF-only readers.
+        try:
+            links = transition_links(meta["links"])
+        except EdgeConflict as exc:
+            raise Held(str(exc)) from exc
+        new_body, added_body = mirror_body(body, links, rel)
+        if links != meta["links"] or new_body != body:
+            meta["links"] = links
+            _check_body(body, new_body, added_body, [])
+            body = new_body
+            record["steps"].append("edges")
     comments = comment_lines(block)
 
     needs_yaml = not strict_ok
@@ -984,6 +1003,9 @@ def _check_lossless(old: dict, new: dict) -> None:
             if key == "timestamp" and kept.get(("generated", "at")) == encoded:
                 continue
             if key == "author" and kept.get(("generated", "by")) == encoded:
+                continue
+            # #369 adds the transition key to each edge; the edges are the same.
+            if key == "links" and same_edges(value, new.get("links")):
                 continue
             raise Held(f"legacy value for {_show(path)} would be lost")
 

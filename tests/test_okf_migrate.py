@@ -100,6 +100,12 @@ def restore(new_meta: dict) -> dict:
     if "verified" in legacy:
         meta.pop("verified", None)
     meta.update(legacy)
+    if isinstance(meta.get("links"), list):
+        # Undo the edges step: drop the transition key when it repeats target.
+        meta["links"] = [
+            {k: v for k, v in l.items() if not (k == "to" and l.get("target") == v)} if isinstance(l, dict) else l
+            for l in meta["links"]
+        ]
     return meta
 
 
@@ -285,7 +291,11 @@ class TestLegacySimulation(unittest.TestCase):
                 continue
             migrated += 1
             nblock, nbody = m.split_frontmatter(new)
-            self.assertEqual(nbody, m.split_frontmatter(text)[1])
+            body = m.split_frontmatter(text)[1]
+            # The edges step only appends a ## Related mirror; the old body is a prefix.
+            self.assertTrue(nbody.startswith(body.rstrip("\n")), f"record {i}")
+            extra = nbody[len(body.rstrip("\n")):].strip()
+            self.assertTrue(not extra or extra.startswith("## Related"), f"record {i}")
             # The old writer spelled an empty list as an empty key (YAML null).
             got = {k: v for k, v in restore(m.strict_read(nblock)).items() if v not in ([], None)}
             self.assertEqual(json.dumps(got, sort_keys=True), json.dumps(want, sort_keys=True), f"record {i}")
@@ -326,7 +336,7 @@ class TestBundleRun(unittest.TestCase):
         self.assertEqual(plan.returncode, 0, plan.stdout)
         self.assertEqual({p: p.read_bytes() for p in self.bundle.rglob("*.md")}, before, "plan must not write")
         report = json.loads(plan.stdout)
-        self.assertEqual(report["by_step"], {"index": 1, "log": 1, "trust": 2, "yaml": 1})
+        self.assertEqual(report["by_step"], {"edges": 1, "index": 1, "log": 1, "trust": 2, "yaml": 1})
         applied = self.cli("apply")
         self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
         self.assertTrue(json.loads(applied.stdout)["retrieval_check"]["ok"])

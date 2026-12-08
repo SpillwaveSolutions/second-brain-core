@@ -144,6 +144,15 @@
   started, only from backups whose checksum matches, and clears a partial
   journal. A no-change `apply` still reports recall readiness, and exits 1
   when recall cannot read the bundle.
+- Typed edges are mirrored as body links (planning-board #369, OKF v0.3
+  section 6.1, AI-XF 6.1 and 6.4). `write --link REL:/path.md` and the new
+  migration step `edges` write each in-bundle edge both in frontmatter
+  `links` and as a plain `## Related` body link, with spaces
+  percent-encoded. Entries carry both `target` and `to` for one release;
+  readers accept `target`, `to` or `href`, and packs follow relative body
+  links. A test shows an OKF-only reader reaches every in-bundle edge after
+  migration, with the retrieval snapshot unchanged. New shared module
+  `scripts/okf_edges.py`. sample-knowledge is migrated.
 - One-pass bundle migration to OKF v0.3 (planning-board #363, #364, #365):
   `scripts/okf_migrate.py detect|plan|apply`. It repairs frontmatter,
   strips subdirectory index frontmatter, dates `log.md`, and moves
