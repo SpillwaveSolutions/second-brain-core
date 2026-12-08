@@ -1340,7 +1340,11 @@ def recover(bundle: Path, *, live_progress: bool = False) -> dict:
     progress = journal / "progress"
     started = set()
     if progress.exists():
-        started = {int(x) for x in progress.read_text(encoding="utf-8").split() if x.isdigit()}
+        try:  # a damaged record is only a weaker hint; every file is checked anyway (round 13 M3)
+            words = progress.read_bytes().decode("ascii", errors="replace").split()
+        except OSError:
+            words = []
+        started = {int(x) for x in words if x.isascii() and x.isdigit()}
     # Every file is checked, whatever progress says: progress is only a hint,
     # since it can be emptied or removed by hand. Bytes the run wrote are
     # restored; a file holding neither old nor new bytes is refused, so the
@@ -1367,7 +1371,9 @@ def recover(bundle: Path, *, live_progress: bool = False) -> dict:
         if current is None or _sha(current) != entry["new"]:
             # Edited after the migration wrote it, or removed. Never clobber that.
             reason = ("changed since the migration wrote it" if entry["n"] in started
-                      else "changed, and progress does not say the run replaced it")
+                      else "changed, and progress does not say the run replaced it; if this edit is "
+                           "yours and the file was never migrated, run recover again after reverting it, "
+                           "or delete the journal once every other file is restored")
             refused.append({"path": entry["path"], "reason": reason})
             continue
         backup = journal / "files" / f"{entry['n']}.orig"
