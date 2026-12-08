@@ -77,9 +77,10 @@ MIGRATION_ACTOR = "okf-migrate/0.3"
 LEGACY_KEY = "x-sbc-legacy"
 STEPS = ("yaml", "index", "log", "trust", "edges", "lifecycle")
 JOURNAL = ".okf-migrate-journal"
+TOMBSTONE = ".okf-migrate-journal.done"
 ACTOR_RE = re.compile(r"^([^\s/:]+/\S+|[A-Za-z][A-Za-z0-9+.-]*:\S+)$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_OPEN = re.compile(r"^---[ \t]*\r?\n")
+_OPEN = re.compile(r"^---[ \t]*\r?(?:\n|\Z)")  # as sbc._OPENING_FENCE (F1)
 _CLOSE = re.compile(r"^---[ \t]*\r?$", re.M)
 _KEY_LINE = re.compile(r"^([A-Za-z_][\w.-]*|x-[\w.-]+):(?:[ \t]+(.*))?$")
 _LOG_ENTRY = re.compile(r"^[-*] +(\d{4}-\d{2}-\d{2})((?:T[0-9:.]+(?:Z|[+-]\d{2}:?\d{2})?)?)")
@@ -232,6 +233,14 @@ def legacy_read(block: str) -> tuple[dict, str]:
     except yaml.YAMLError:
         meta = line_read(block)
         method = "lines"
+        # The old readers fell back to sbc's hand-written parser. Where it
+        # reads a line differently ("- urn:x" as {urn: x}), hold (B2).
+        try:
+            naive = sbc._parse_frontmatter_naive(block)
+        except Exception:
+            naive = None
+        if naive != meta:
+            raise Held("the line reader and the old hand-written reader disagree")
     else:
         _duplicate_keys(block)
     if meta is None:
@@ -251,9 +260,14 @@ def comment_lines(block: str) -> list[str]:
     # PyYAML drops comments while scanning. Find text after the last token
     # on each line that starts with " #" or a line that is only a comment.
     ends: dict[int, int] = {}
+    inside: set[int] = set()
     for tok in tokens:
         ends[tok.end_mark.line] = max(ends.get(tok.end_mark.line, 0), tok.end_mark.column)
+        # Lines inside a multi-line scalar are text, never comments (F8).
+        inside.update(range(tok.start_mark.line + 1, tok.end_mark.line))
     for number, line in enumerate(block.splitlines()):
+        if number in inside:
+            continue
         rest = line[ends.get(number, 0):]
         stripped = rest.strip()
         if stripped.startswith("#"):
@@ -262,6 +276,14 @@ def comment_lines(block: str) -> list[str]:
 
 
 # ---------------------------------------------------------------- steps
+
+def _stamp_text(text: str) -> str:
+    """Normalize a valid ISO-8601 string the way _stamp normalizes a value."""
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        return text
+    moment = _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return _stamp(moment)
+
 
 def _stamp(value) -> str:
     if isinstance(value, _dt.datetime):
@@ -472,6 +494,8 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
     if extra:
         raise Held(f"log frontmatter has keys with no place in the body: {sorted(extra)}")
     lines = body.splitlines()
+    if any(re.match(r"^ {0,3}(```|~~~)", ln) for ln in lines):
+        raise Held("log has a code fence; entries inside it are not log entries")  # B3
     title_line = None
     k = 0
     while k < len(lines) and not lines[k].strip():
@@ -482,6 +506,7 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
     preamble: list[str] = []
     entries: list[tuple[str, str, list[str]]] = []  # (date, sort key, lines)
     section_date = None
+    orphan = False
     dropped = []
     for line in lines[k:]:
         heading = re.match(r"^## +(\d{4}-\d{2}-\d{2})\s*$", line)
@@ -500,16 +525,22 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
             raise Held(f"log entry date is not a real date: {entry.group(1)}")
         if entry and section_date and entry.group(1)[:10] != section_date:
             raise Held(f"log entry {entry.group(1)[:10]} sits under the heading {section_date}")  # C3
+        if entry and section_date is None:
+            orphan = True
         if entry:
-            entries.append((entry.group(1), entry.group(1) + entry.group(2), [line]))
+            entries.append((entry.group(1)[:10], entry.group(1) + entry.group(2), [line]))
         elif section_date and (not entries or entries[-1][0] != section_date) and line.strip():
-            entries.append((section_date, section_date, [line]))
+            # Undated text that opens a day stays at the top of that day (F3).
+            entries.append((section_date, section_date + "~", [line]))
         elif entries:
             entries[-1][2].append(line)
         else:
             preamble.append(line)
     # Every dated heading must come back: one with no entry, or with entries
     # of another date, would vanish in the rewrite (Tech Council N3).
+    if orphan and dropped:
+        # An entry before the first heading would end up under it (F3).
+        raise Held("log has entries before its first dated heading")
     heading_dates = [ln.strip()[3:].strip() for ln in dropped]
     entry_dates = {e[0] for e in entries}
     if any(d not in entry_dates for d in heading_dates):
@@ -708,7 +739,11 @@ def _check_line_values(meta: dict, block: str) -> None:
             if raw[:1] in "\"'":
                 raise Held(f"legacy line {number}: a quoted value YAML cannot read the same way") from None
             continue  # YAML cannot read it at all: the line reader's text is the only reading
-        if not (isinstance(seen, dict) and seen.get("v") == decoded):
+        value = seen.get("v") if isinstance(seen, dict) else None
+        if isinstance(value, (_dt.date, _dt.datetime)) and isinstance(decoded, str) and \
+                not nested and _valid_moment(decoded) and _stamp(value) == _stamp_text(decoded):
+            continue  # a bare timestamp names the same instant either way (F7)
+        if not (isinstance(seen, dict) and value == decoded):
             raise Held(f"legacy line {number}: YAML would read {raw[:30]!r} as something else")
 
 
@@ -728,6 +763,9 @@ def _no_block_scalar_comments(block: str) -> None:
                 raise Held("a block scalar header carries a comment")
     if not tokens and re.search(r"(?:^|[\s:-])[|>][-+0-9]*[ \t]+#", block, re.M):
         raise Held("a block scalar header carries a comment")
+    if any(isinstance(tok, yaml.TagToken) for tok in tokens):
+        # "!!int 007" reads as 7: the tag, not the spelling, decides (F9).
+        raise Held("an explicit YAML tag decides a value the rewrite cannot keep")
 
 
 def _no_comments(block: str) -> None:
@@ -765,6 +803,7 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
         if is_log and "log" in steps and re.search(r"^[-*] +\d{4}-\d{2}-\d{2}", body, re.M):
             new_body, added, dropped, _ = step_log({}, body)
             if new_body != body:
+                new_body = _with_comment(new_body, {}, added)  # F3: say what was made up
                 _check_body(body, new_body, added, dropped)
                 record["steps"].append("log")
                 return new_body, record
@@ -1083,6 +1122,33 @@ def _mark_started(journal: Path, n: int) -> None:
         _fsync_dir(journal)  # the progress entry itself must survive a power cut (C6)
 
 
+def _clear_tombstone(bundle: Path) -> None:
+    tomb = bundle / TOMBSTONE
+    if tomb.is_dir() and not tomb.is_symlink():
+        shutil.rmtree(tomb)
+
+
+def _discard_journal(bundle: Path, journal: Path, parents=()) -> None:
+    """Retire the journal in one step, then delete it (B1).
+
+    rmtree deletes in directory order, so a cut could leave a journal with
+    some backups gone. Renaming it to a tombstone first means recover sees
+    either the whole journal or none. The parents of every replaced file are
+    synced first, so no backup goes before its restore is durable (F2).
+    """
+    for parent in sorted(set(parents)):
+        _fsync_dir(parent)
+    _clear_tombstone(bundle)
+    os.replace(journal, bundle / TOMBSTONE)
+    _fsync_dir(bundle)
+    shutil.rmtree(bundle / TOMBSTONE)
+
+
+def _committed(journal: Path) -> bool:
+    marker = journal / "committed"
+    return marker.is_file() and not marker.is_symlink() and marker.read_bytes() == b"ok\n"
+
+
 def recover(bundle: Path) -> dict:
     """Restore every file a journaled run replaced. Safe to run twice.
 
@@ -1090,12 +1156,13 @@ def recover(bundle: Path) -> dict:
     restored only if its checksum matches the manifest, and only over bytes
     the migration wrote; anything else is refused and the journal is kept.
     """
+    _clear_tombstone(bundle)
     journal = bundle / JOURNAL
     if not journal.exists():
         return {"journal": False, "restored": [], "refused": []}
     manifest = journal / "manifest.json"
-    if (journal / "committed").exists():
-        shutil.rmtree(journal)  # the run finished; only its cleanup was cut short
+    if _committed(journal):
+        _discard_journal(bundle, journal)  # the run finished; only its cleanup was cut short
         return {"journal": True, "committed": True, "restored": [], "refused": []}
     if not manifest.exists():
         if (journal / "progress").exists():
@@ -1103,7 +1170,7 @@ def recover(bundle: Path) -> dict:
             return {"journal": True, "restored": [], "refused": [
                 {"path": JOURNAL, "reason": "progress recorded but the manifest is missing"}]}
         # Killed before the manifest was published: nothing was replaced.
-        shutil.rmtree(journal)
+        _discard_journal(bundle, journal)
         return {"journal": True, "partial": True, "restored": [], "refused": []}
     data = json.loads(manifest.read_text(encoding="utf-8"))
     # Remove only the temp files this run could have made (N12).
@@ -1117,11 +1184,12 @@ def recover(bundle: Path) -> dict:
     started = set()
     if progress.exists():
         started = {int(x) for x in progress.read_text(encoding="utf-8").split() if x.isdigit()}
-    restored, refused = [], []
+    restored, refused, parents = [], [], set()
     for entry in data["files"]:
         if entry["n"] not in started:
             continue
         path = bundle / entry["path"].lstrip("/")
+        parents.add(path.parent)
         current = path.read_bytes() if path.exists() else None
         if current is not None and _sha(current) == entry["old"]:
             continue
@@ -1137,7 +1205,7 @@ def recover(bundle: Path) -> dict:
         _write_atomic(path, old, entry["mode"])
         restored.append(entry["path"])
     if not refused:
-        shutil.rmtree(journal)
+        _discard_journal(bundle, journal, parents)  # a retry syncs too (F2)
     return {"journal": True, "restored": restored, "refused": refused}
 
 
@@ -1225,6 +1293,7 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
     repaired = {r["path"]: set(r.get("repaired") or []) for r in changed}
     before = retrieval_view(bundle, legacy=True)
     try:
+        _clear_tombstone(bundle)
         journal = _journal_open(bundle, plans)
     except Held as exc:
         report["error"] = str(exc)
@@ -1257,9 +1326,11 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         return report
     # Publish "committed" before the backups go, so an interrupted cleanup
     # is finished by recover, never rolled back half way (O2).
-    _write_private(journal / "committed", b"ok\n")
+    # The marker is published by rename, so it is whole or absent (F6).
+    _write_private(journal / "committed.tmp", b"ok\n")
+    os.replace(journal / "committed.tmp", journal / "committed")
     _fsync_dir(journal)
-    shutil.rmtree(journal)
+    _discard_journal(bundle, journal, {p[0].parent for p in plans})
     report["applied"] = True
     return report
 
@@ -1303,13 +1374,15 @@ def retrieval_view(bundle: Path, *, legacy: bool) -> dict:
     """
     concepts, errors = {}, {}
     for path in bundle_files(bundle):
-        if path.name in ("index.md", "log.md"):
-            continue
         rel = "/" + path.relative_to(bundle).as_posix()
         try:
-            meta, body = sbc.parse_frontmatter(path.read_text(encoding="utf-8"), lenient=legacy)
+            meta, body = sbc.parse_frontmatter(path.read_text(encoding="utf-8"), lenient=legacy,
+                                               require_canonical=not legacy)
         except (sbc.FrontmatterError, UnicodeDecodeError) as exc:
+            # Index and log pages count too: a broken one is not recall-ready (F1).
             errors[rel] = str(exc).splitlines()[0][:120]
+            continue
+        if path.name in ("index.md", "log.md"):
             continue
         if not meta.get("type"):
             continue
