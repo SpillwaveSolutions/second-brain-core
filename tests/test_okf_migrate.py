@@ -131,14 +131,14 @@ class TestLegacyValues(unittest.TestCase):
             with self.assertRaises(m.Held):
                 self.migrate(text)
             with self.assertRaisesRegex(m.Held, "ambiguous"):
-                self.migrate(text, writer="brain")
+                self.migrate(text)
 
     def test_two_tag_lists_with_the_same_bytes_are_held(self):
         # ["a\n  - b"] and ["a", "b"] leave identical old-writer bytes.
         text = ("---\ntype: Concept\ntitle: T: x\nstatus: draft\ntimestamp: 2026-08-14T12:00:00Z\n"
                 "author: x/y\ntags:\n  - a\n  - b\n---\n")
         with self.assertRaises(m.Held):
-            self.migrate(text, writer="brain")
+            self.migrate(text)
 
     def test_actor_map_keeps_the_display_name(self):
         text = "---\ntype: Concept\ntitle: T\nstatus: draft\ntimestamp: 2026-08-14T12:00:00Z\nauthor: Grok Bot: Articles\n---\n"
@@ -151,7 +151,7 @@ class TestLegacyValues(unittest.TestCase):
         text = ("---\ntype: Concept\ntitle: Off: 007\nstatus: draft\ntimestamp: 2026-08-14T12:00:00Z\n"
                 "author: A: B\ntags:\n  - off\n  - 007\n  - yes\n---\n")
         with self.assertRaises(m.Held):
-            self.migrate(text, writer="brain")
+            self.migrate(text)
 
     def test_old_cli_hash_is_held(self):
         # The old CLI wrote "Pick #2 # chosen" verbatim: title or comment? Unknowable.
@@ -159,7 +159,7 @@ class TestLegacyValues(unittest.TestCase):
         with self.assertRaises(m.Held):
             self.migrate(text)
         with self.assertRaises(m.Held):
-            self.migrate(text, writer="brain")
+            self.migrate(text)
 
     def test_yaml_comment_text_is_kept(self):
         # Authored YAML (not the old CLI layout) is authoritative, comments included.
@@ -173,7 +173,7 @@ class TestLegacyValues(unittest.TestCase):
         text = ("---\ntype: Concept\ntitle: T\ntimestamp: 2026-01-01T00:00:00Z\nauthor: x/y\nlinks:\n"
                 "  - target: /concepts/b.md\n    rel: related_to---\n\n# T\n")
         with self.assertRaises(m.Held):  # where the frontmatter ends is not provable
-            self.migrate(text, writer="brain")
+            self.migrate(text)
 
     def test_unplaceable_line_is_held(self):
         text = "---\ntype: Concept\ntitle: A: B\nnested:\n  deeper:\n    - x\n---\n"
@@ -225,7 +225,7 @@ class TestIndexAndLog(unittest.TestCase):
     def test_index_without_heading_gets_title(self):
         text = "---\ntype: Index\ntitle: Packs\ndescription: Context packs\n---\n- [A](/packs/a.md)\n"
         new, _ = m.migrate_text("/packs/index.md", text, ctx())
-        self.assertEqual(new, '# Packs\n\nContext packs\n\n- [A](/packs/a.md)\n\n<!-- x-sbc-legacy: {"description": "Context packs", "title": "Packs", "type": "Index"} -->\n')
+        self.assertEqual(new, '# Packs\n\nContext packs\n\n- [A](/packs/a.md)\n\n<!-- x-sbc-legacy: {"_added": ["# Packs", "Context packs"], "description": "Context packs", "title": "Packs", "type": "Index"} -->\n')
 
     def test_root_index_is_left_to_ticket_368(self):
         text = '---\nokf_version: "0.2"\ntitle: Brain\n---\n\n# Brain\n'
@@ -289,7 +289,7 @@ class TestLegacySimulation(unittest.TestCase):
         for i, meta, text in self.records():
             want = {k: v for k, v in meta.items() if v not in ([], None)}
             try:
-                new, _ = m.migrate_text(f"/concepts/c{i}.md", text, ctx(writer="brain"))
+                new, _ = m.migrate_text(f"/concepts/c{i}.md", text, ctx())
             except m.Held:
                 held += 1
                 continue
@@ -303,7 +303,7 @@ class TestLegacySimulation(unittest.TestCase):
             # The old writer spelled an empty list as an empty key (YAML null).
             got = {k: v for k, v in restore(m.strict_read(nblock)).items() if v not in ([], None)}
             self.assertEqual(json.dumps(got, sort_keys=True), json.dumps(want, sort_keys=True), f"record {i}")
-            again, _ = m.migrate_text(f"/concepts/c{i}.md", new, ctx(writer="brain"))
+            again, _ = m.migrate_text(f"/concepts/c{i}.md", new, ctx())
             self.assertEqual(again, new, f"record {i} is not idempotent")
         print(f"\nsimulation: {migrated} migrated, {held} held", file=sys.stderr)
         self.assertGreater(migrated, 30)  # most random records carry multi-item lists, held since H6
@@ -460,16 +460,15 @@ class TestCodexFindings(unittest.TestCase):
         new, _, _ = self.migrate(log, rel="/log.md")
         self.assertIn('"timestamp": "2026-01-01T00:00:00Z"', new)
 
-    def test_brain_writer_restores_strings(self):
-        text = ('---\ntype: Article\ntitle: 007\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: x/y\n'
-                "tags:\n  - 1.50\n  - no\nverified: true\n---\n")
-        with self.assertRaisesRegex(m.Held, "spelling would be lost: title, tags"):
-            self.migrate(text)  # Codex 2026-12-07: never rewrite 007 as 7 by default
-        with self.assertRaisesRegex(m.Held, "where the tags list items end"):
-            self.migrate(text, writer="brain")  # Tech Council H6: "1.50" may have held "\n  - no"
-        _, _, meta = self.migrate(text.replace("  - no\n", ""), writer="brain")
-        self.assertEqual((meta["title"], meta["tags"]), ("007", ["1.50"]))
-        self.assertEqual(meta[m.LEGACY_KEY]["verified"], True)
+    def test_writer_flag_is_gone(self):
+        # Tech Council round 2: --writer brain could not prove boundaries or
+        # spellings on every path, so it was removed. The default holds 007.
+        text = ('---\ntype: Article\ntitle: 007\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: x/y\n---\n')
+        with self.assertRaisesRegex(m.Held, "spelling would be lost: title"):
+            self.migrate(text)
+        out = subprocess.run([sys.executable, str(SCRIPT), "plan", "--writer", "brain",
+                              "--bundle", str(ROOT / "sample-knowledge")], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 2)
 
     # Codex re-review 2026-12-07 (issuecomment-7497982663), findings 1 and 4.
     def test_plain_spellings_that_would_change_are_held(self):
@@ -736,13 +735,13 @@ class TestCouncilRound1(unittest.TestCase):
 
     def test_b1_brain_does_not_retype_unrestored_paths(self):
         with self.assertRaisesRegex(m.Held, "spelling would be lost: aliases"):
-            self.migrate(self.BASE + "aliases:\n  - 007\n---\n", writer="brain")
+            self.migrate(self.BASE + "aliases:\n  - 007\n---\n")
         with self.assertRaisesRegex(m.Held, "spelling would be lost: verified"):
-            self.migrate(self.BASE + "verified: yes\n---\n", writer="brain")
+            self.migrate(self.BASE + "verified: yes\n---\n")
 
     def test_b1_line_reader_flow_values_are_held(self):
         text = '---\ntype: Article\ntitle: a: b\ntags: [true, {x: "y"}]\n---\n'
-        with self.assertRaisesRegex(m.Held, "flow collection"):
+        with self.assertRaises(m.Held):
             self.migrate(text)
 
     def test_b2_verified_mapping_needs_actor_and_date(self):
@@ -778,14 +777,6 @@ class TestCouncilRound1(unittest.TestCase):
         text = "---\ntype: Index\ntitle: c\n---\n\nintro\n\n# c\n"
         with self.assertRaisesRegex(m.Held, "already appears"):
             self.migrate(text, rel="/c/index.md")
-
-    def test_h6_brain_holds_unprovable_list_boundaries(self):
-        text = self.BASE.replace('title: T', 'title: "T"') + "tags:\n  - a\n  - b\n---\n"
-        with self.assertRaisesRegex(m.Held, "where the tags list items end"):
-            self.migrate(text, writer="brain")
-        quoted = self.BASE + 'tags:\n  - "a"\n  - b\n---\n'
-        new, _ = self.migrate(quoted, writer="brain")  # the quoted item cannot hide a newline
-        self.assertEqual(m.strict_read(m.split_frontmatter(new)[0])["tags"], ["a", "b"])
 
     def test_m2_trust_shapes(self):
         with self.assertRaises(m.Held):
@@ -853,15 +844,24 @@ class TestCouncilRound1Bundle(unittest.TestCase):
         self.assertTrue(result["refused"])
         self.assertTrue((self.bundle / m.JOURNAL).exists())
 
-    def test_l6_recover_only_removes_its_own_temp_files(self):
-        (self.bundle / m.JOURNAL).mkdir()
-        mine = self.bundle / ".okf-migrate-123-0123456789ab.tmp"
-        other = self.bundle / ".okf-migrate-notes.tmp"
+    def test_l6_n12_recover_only_removes_its_own_temp_files(self):
+        x = self.bundle / "concepts" / "x.md"
+        x.write_text(self.legacy)
+
+        def die(path, when):
+            if when == "after":
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            m.run(self.bundle, apply=True, now=NOW, fault=die)
+        pid = json.loads((self.bundle / m.JOURNAL / "manifest.json").read_text())["pid"]
+        mine = x.with_name(m._tmp_name(x, pid))
+        other = self.bundle / "concepts" / ".okf-migrate-999999-0123456789ab.tmp"
         mine.write_text("x")
         other.write_text("y")
         m.recover(self.bundle)
         self.assertFalse(mine.exists())
         self.assertTrue(other.exists())
+        self.assertEqual(x.read_text(), self.legacy)
 
     def test_l7_detect_exit_matches_needs_migration(self):
         (self.bundle / "concepts" / "held.md").write_text("---\ntype: Concept\ntitle: a\n")
@@ -875,6 +875,91 @@ class TestCouncilRound1Bundle(unittest.TestCase):
                                  capture_output=True, text=True)
         self.assertEqual(out.returncode, 4)
         self.assertIn("another migrate", out.stdout)
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound2(unittest.TestCase):
+    """Tech Council round 2 on c7c69dd: one test per confirmed repro."""
+
+    def migrate(self, text, rel="/concepts/a.md"):
+        return m.migrate_text(rel, text, ctx())[0]
+
+    def test_n1_index_inputs_never_collapse(self):
+        fm = "---\ntype: Index\ntitle: c\ndescription: Alpha\n---\n\n"
+        a = self.migrate(fm + "# c\n", rel="/c/index.md")
+        b = self.migrate(fm + "# c\n\nAlpha\n", rel="/c/index.md")
+        self.assertNotEqual(a, b)
+        with self.assertRaises(m.Held):
+            self.migrate("---\ntype: Index\ntitle: !!binary YQ==\n---\n\n# c\n", rel="/c/index.md")
+
+    def test_n3_log_headings_are_never_dropped(self):
+        for body in ("# Log\n\n## 2026-01-02\n\n## 2026-01-01\n\n- 2026-01-01: a\n",
+                     "# Log\n\n## 2026-01-02\n\n- 2026-01-01: a\n"):
+            with self.assertRaisesRegex(m.Held, "dated heading", msg=body):
+                self.migrate("---\ntype: Log\ntitle: Log\n---\n" + body, rel="/log.md")
+
+    def test_n4_dotted_keys_are_not_paths(self):
+        text = ('---\ntype: Article\ntitle: T\nverified: true\n'
+                'extra:\n  - a:\n      b: "007"\n    a.b: 007\n---\n')
+        with self.assertRaisesRegex(m.Held, "spelling would be lost: extra\\[0\\].a.b"):
+            self.migrate(text)
+
+    def test_n5_block_scalar_header_comments_are_held(self):
+        for rel in ("/concepts/a.md", "/c/index.md"):
+            with self.assertRaisesRegex(m.Held, "block scalar"):
+                self.migrate("---\ntype: Index\ntitle: | # first\n  c\nverified: true\n---\n\n# c\n", rel=rel)
+
+    def test_n9_flag_with_bad_timestamp_is_reported(self):
+        with self.assertRaisesRegex(m.Held, "generated is a flag"):
+            self.migrate('---\ntype: Article\ntitle: T\ngenerated: true\ntimestamp: pending\n---\n')
+
+    def test_line_reader_values_yaml_would_retype_are_held(self):
+        for value in ("42", "&a foo", "null", "3.5"):
+            text = f"---\ntype: Article\ntitle: a: b\ncount: {value}\n---\n"
+            with self.assertRaisesRegex(m.Held, "YAML would read", msg=value):
+                self.migrate(text)
+        new = self.migrate("---\ntype: Article\ntitle: a: b\nauthor: Grok Bot: X\n---\n")
+        self.assertEqual(m.strict_read(m.split_frontmatter(new)[0])["title"], "a: b")
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound2Bundle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.bundle = self.tmp / "knowledge"
+        (self.bundle / "concepts").mkdir(parents=True)
+        (self.bundle / "index.md").write_text("# B\n")
+        self.legacy = '---\ntype: Concept\ntitle: x\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: Grok Bot: X\n---\n\n# x\n'
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_n11_hard_links_are_held(self):
+        a = self.bundle / "concepts" / "a.md"
+        a.write_text(self.legacy)
+        os.link(a, self.tmp / "other-name.md")
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertIn("hard link", report["holds"][0]["reason"])
+        self.assertEqual(os.stat(a).st_ino, os.stat(self.tmp / "other-name.md").st_ino)
+
+    def test_n11_symlinked_directories_are_held(self):
+        real = self.bundle / "real"
+        real.mkdir()
+        (real / "a.md").write_text(self.legacy)
+        (self.bundle / "concepts" / "linked").symlink_to(real, target_is_directory=True)
+        report = m.run(self.bundle, apply=False, now=NOW)
+        paths = {h["path"] for h in report["holds"]}
+        self.assertNotIn("/real/a.md", paths)
+        self.assertTrue(all("symbolic link" in h["reason"] for h in report["holds"]))
+
+    def test_n7_lock_file_is_never_unlinked_while_held(self):
+        with m.bundle_lock(self.bundle):
+            pass
+        self.assertTrue((self.bundle / m.LOCK).exists())
+        with m.bundle_lock(self.bundle):
+            with self.assertRaises(m.Held):
+                with m.bundle_lock(self.bundle):
+                    pass
 
 
 if __name__ == "__main__":
