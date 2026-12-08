@@ -600,13 +600,21 @@ def carry_trust(dest: Path, meta: dict, body: str, author: str) -> dict:
             meta["verified"] = value
         elif str(key).startswith("x-") and key not in meta:
             meta[key] = value
+    keep = {}
     legacy_verified = previous.get("verified")
     if legacy_verified is not None and not isinstance(legacy_verified, list):
-        # true, or a note: never dropped by a rewrite (#363 round 10 F2).
+        keep["verified"] = legacy_verified  # true, or a note (#363 round 10 F2)
+    if not isinstance(previous.get("generated"), dict):
+        for key in ("timestamp", "author"):  # legacy provenance (round 11 L5)
+            if previous.get(key) not in (None, "") and key not in meta:
+                keep[key] = previous[key]
+    if keep:
         legacy = dict(meta.get("x-sbc-legacy") or {})
-        if legacy.get("verified", legacy_verified) != legacy_verified:
-            raise ValueError("verified holds a legacy value that x-sbc-legacy cannot also keep")
-        legacy["verified"] = legacy_verified
+        for key, value in keep.items():
+            old = legacy.get(key, value)
+            if type(old) is not type(value) or old != value:  # true is not 1 (round 11 L2)
+                raise ValueError(f"{key} holds a legacy value that x-sbc-legacy already holds differently")
+            legacy[key] = value
         meta["x-sbc-legacy"] = legacy
         if not isinstance(meta.get("verified"), list):
             meta.pop("verified", None)
@@ -672,15 +680,23 @@ def cmd_verify(args) -> int:
     author = resolve_author(getattr(args, "author", "") or None)
     by = args.by or author
     if by.startswith("human:") and by != author:
-        print(json.dumps({"ok": False, "error": f"only the human session {by} may record {by}",
-                          "hint": "an agent records its own actor; a person signs with SECOND_BRAIN_IDENTITY=human:<id>"}))
+        print(json.dumps({"ok": False, "error": f"verified.by must be the session identity; {by} is not it",
+                          "hint": "identity is self-asserted: a person signs with SECOND_BRAIN_IDENTITY=human:<id>"}))
         return 1
     if by != author:
         print(json.dumps({"ok": False, "error": f"verified.by must be the session actor {author}"}))
         return 1
     bundle = resolve_bundle(args.bundle)
     dest = bundle / args.path.lstrip("/")
+    if not dest.resolve().is_relative_to(bundle.resolve()):
+        print(json.dumps({"ok": False, "error": "path is outside the bundle"}))  # round 11 M4
+        return 1
     meta, body = parse_frontmatter(dest.read_text(encoding="utf-8"))
+    if any(v is None for v in meta.values()):
+        # The writer drops null keys; okf_migrate keeps them under x-sbc-legacy (round 11 M3).
+        print(json.dumps({"ok": False, "error": "frontmatter has null keys the writer would drop",
+                          "hint": "run okf_migrate.py apply first"}))
+        return 1
     current = meta.get("verified")
     if current not in (None, []) and not isinstance(current, list):
         # A legacy value (true, a note) is never overwritten; migrate it first (#363).
@@ -829,7 +845,11 @@ def cmd_write(args) -> int:
         # Shape the edges before the save-trap comparison, so a resave is a no-op.
         meta["links"] = transition_links(links)
         body, _ = mirror_body(body, meta["links"])
-    meta = carry_trust(dest, meta, body, author)
+    try:
+        meta = carry_trust(dest, meta, body, author)
+    except ValueError as exc:  # round 11 L1: no traceback, nothing written
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 1
     write_concept(dest, meta, body)
     catalog_index(bundle, folder, folder.replace("-", " ").title())
     event = None
@@ -1126,7 +1146,7 @@ def cmd_pack(args) -> int:
         matches = [
             p
             for p, c in concepts.items()
-            if str(c["meta"].get("title") or "").lower() == root.lower()  # number titles (#363 F10)
+            if ("" if c["meta"].get("title") is None else str(c["meta"]["title"])).lower() == root.lower()  # F10, M5
             or p.endswith("/" + root + ".md")
             or p.endswith(root + ".md")
         ]
