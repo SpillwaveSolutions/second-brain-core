@@ -10,6 +10,15 @@
   `rank` and the signals used. Shared module `scripts/okf_rank.py`. It is
   promoted to the default only after the retrieval lab measures a gain on
   the #315 KPIs.
+- Tech Council round 5 on dfd2612 (#363). Held, never guessed: logs with
+  HTML blocks or comments, an undated bullet after a dated log entry,
+  multi-line plain strings, and times that overflow when normalized (a
+  year-1 time no longer stops planning for the whole bundle). When the log
+  sort moves entries, the legacy comment lists where they came from, so
+  logs that differ only in order never give the same page. A journal or
+  tombstone holding anything this tool does not write is never deleted,
+  and the tombstone is checked before the journal is opened. A failed
+  `committed` write rolls back. `recover` skips a temp file it cannot read.
 - Tech Council round 4 on cd6d3e4 (#363). A finished run retires its
   journal by renaming it to a tombstone before deleting it, so a cut
   cleanup can never leave half the backups; `apply` and `recover` clear a
