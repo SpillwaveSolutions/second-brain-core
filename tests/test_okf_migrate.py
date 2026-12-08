@@ -851,7 +851,7 @@ class TestCouncilRound1Bundle(unittest.TestCase):
         pid = json.loads((self.bundle / m.JOURNAL / "manifest.json").read_text())["pid"]
         mine = x.with_name(m._tmp_name(x, pid))
         other = self.bundle / "concepts" / ".okf-migrate-999999-0123456789ab.tmp"
-        mine.write_text("x")
+        mine.write_bytes(x.read_bytes())  # the "after" fault leaves the new bytes in place
         other.write_text("y")
         m.recover(self.bundle)
         self.assertFalse(mine.exists())
@@ -890,7 +890,7 @@ class TestCouncilRound2(unittest.TestCase):
     def test_n3_log_headings_are_never_dropped(self):
         for body in ("# Log\n\n## 2026-01-02\n\n## 2026-01-01\n\n- 2026-01-01: a\n",
                      "# Log\n\n## 2026-01-02\n\n- 2026-01-01: a\n"):
-            with self.assertRaisesRegex(m.Held, "dated heading", msg=body):
+            with self.assertRaisesRegex(m.Held, "dated heading|sits under the heading", msg=body):
                 self.migrate("---\ntype: Log\ntitle: Log\n---\n" + body, rel="/log.md")
 
     def test_n4_dotted_keys_are_not_paths(self):
@@ -955,6 +955,122 @@ class TestCouncilRound2Bundle(unittest.TestCase):
             with self.assertRaises(m.Held):
                 with m.bundle_lock(self.bundle):
                     pass
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound3(unittest.TestCase):
+    """Tech Council round 3 on d7f4375: one test per confirmed repro."""
+
+    def migrate(self, text, rel="/concepts/a.md", **kw):
+        return m.migrate_text(rel, text, ctx(**kw))[0]
+
+    def test_c1_block_scalar_comments_in_lists_and_tags_are_held(self):
+        for text in ("---\ntype: Article\ntitle: T\ntags:\n  - | # note\n    a\nverified: true\n---\n",
+                     "---\ntype: Article\ntitle: T\nsummary: !!str | # note\n  a\nverified: true\n---\n"):
+            with self.assertRaisesRegex(m.Held, "block scalar", msg=text):
+                self.migrate(text)
+
+    def test_c2_old_cli_record_without_the_yaml_step_is_held(self):
+        text = ("---\ntype: Concept\ntitle: null\nstatus: draft\n"
+                "timestamp: 2026-01-01T00:00:00Z\nauthor: x/y\n---\n\n# T\n")
+        with self.assertRaisesRegex(m.Held, "needs the yaml step"):
+            self.migrate(text, steps={"index", "trust"})
+        self.assertIn('title: "null"', self.migrate(text))
+
+    def test_c3_log_repeats_and_misplaced_entries_are_held(self):
+        repeated = "# Log\n\n## 2026-01-01\n\n- 2026-01-01: a\n\n## 2026-01-01\n\n- 2026-01-01: b\n"
+        with self.assertRaisesRegex(m.Held, "repeats the heading"):
+            self.migrate("---\ntype: Log\ntitle: Log\n---\n" + repeated, rel="/log.md")
+        misplaced = "# Log\n\n## 2026-01-02\n\n- 2026-01-01: a\n"
+        with self.assertRaisesRegex(m.Held, "sits under the heading"):
+            self.migrate("---\ntype: Log\ntitle: Log\n---\n" + misplaced, rel="/log.md")
+
+    def test_c3_continuation_lines_survive(self):
+        body = "# Log\n\n## 2026-01-01\n\n- 2026-01-01: a\n  more text\n"
+        out = self.migrate("---\ntype: Log\ntitle: Log\n---\n" + body, rel="/log.md")
+        self.assertIn("- 2026-01-01: a\n  more text\n", out)
+        self.assertEqual(out.count("## 2026-01-01"), 1)
+
+    def test_c4_line_values_yaml_reads_differently_are_held(self):
+        cases = {
+            "tags: [true]": "flow collection",
+            'note: "a" # note': "YAML would read",
+            'note: "\\x41"': "YAML would read",
+            "'a': 'b'": "not a key",
+        }
+        for line, reason in cases.items():
+            with self.assertRaisesRegex(m.Held, reason, msg=line):
+                self.migrate(f"---\ntype: Article\ntitle: a: b\n{line}\n---\n")
+
+    def test_c4_bare_boolean_keeps_its_type(self):
+        out = self.migrate("---\ntype: Article\ntitle: a: b\nrel: true\n---\n")
+        self.assertIn("rel: true\n", out)
+
+    def test_c5_every_null_spelling_is_kept(self):
+        for spelling in ("~", "Null", "NULL"):
+            text = f"---\ntype: Article\ntitle: T\nsummary: {spelling}\nverified: true\n---\n"
+            with self.assertRaisesRegex(m.Held, "spelling would be lost", msg=spelling):
+                self.migrate(text)
+
+    def test_o1_flag_that_cannot_become_an_event_is_held(self):
+        for extra in ("author:\n  - a\ntimestamp: \"2026-01-01T00:00:00Z\"\n",
+                      "author: claude-code/x\ntimestamp: soon\n"):
+            with self.assertRaisesRegex(m.Held, "cannot build an event", msg=extra):
+                self.migrate("---\ntype: Article\ntitle: T\ngenerated: true\n" + extra + "---\n")
+
+    def test_o1_lone_flag_is_kept_losslessly(self):
+        out = self.migrate("---\ntype: Article\ntitle: T\ngenerated: true\n---\n")
+        self.assertIn("x-sbc-legacy:\n  generated: true", out)
+
+    def test_o3_glued_fence_is_held(self):
+        with self.assertRaisesRegex(m.Held, "closing ---"):
+            self.migrate("---\ntype: Article\ntitle: abc---\n")
+
+    def test_o5_flatten_uses_tuple_paths(self):
+        flat = dict(m._flatten({"generated": {"by": "a", "at": "b"}, "a.b": 1}))
+        self.assertIn(("generated", "by"), flat)
+        self.assertIn(("a.b",), flat)
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound3Bundle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.bundle = self.tmp / "knowledge"
+        (self.bundle / "concepts").mkdir(parents=True)
+        (self.bundle / "index.md").write_text("# B\n")
+        self.legacy = '---\ntype: Concept\ntitle: x\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: Grok Bot: X\n---\n\n# x\n'
+        self.x = self.bundle / "concepts" / "x.md"
+        self.x.write_text(self.legacy)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_o2_committed_marker_makes_recover_finish_cleanup(self):
+        report = m.run(self.bundle, apply=True, now=NOW)
+        new = self.x.read_text()
+        self.assertNotEqual(new, self.legacy, report)
+        journal = self.bundle / m.JOURNAL
+        journal.mkdir()
+        (journal / "committed").write_text("ok\n")
+        (journal / "manifest.json").write_text("{}")
+        result = m.recover(self.bundle)
+        self.assertTrue(result.get("committed"))
+        self.assertFalse(journal.exists())
+        self.assertEqual(self.x.read_text(), new)
+
+    def test_o4_recover_keeps_a_temp_file_with_foreign_bytes(self):
+        def die(path, when):
+            if when == "after":
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            m.run(self.bundle, apply=True, now=NOW, fault=die)
+        pid = json.loads((self.bundle / m.JOURNAL / "manifest.json").read_text())["pid"]
+        tmp = self.x.with_name(m._tmp_name(self.x, pid))
+        tmp.write_text("someone else's bytes")
+        m.recover(self.bundle)
+        self.assertTrue(tmp.exists())
+        self.assertEqual(self.x.read_text(), self.legacy)
 
 
 if __name__ == "__main__":
