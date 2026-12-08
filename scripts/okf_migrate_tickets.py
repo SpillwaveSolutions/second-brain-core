@@ -120,7 +120,6 @@ def summarize(report: dict) -> dict:
         error_kind = m.group(1) if m else category(str(report["error"]))
     by_step = report.get("by_step") if isinstance(report.get("by_step"), dict) else {}
     unmapped = report.get("unmapped_authors")
-    layout = report.get("layout_accepted")
     return {
         "files": int(report.get("files") or 0),
         "changed": int(report.get("changed") or 0),
@@ -128,7 +127,6 @@ def summarize(report: dict) -> dict:
         "by_step": {str(k): int(v) for k, v in by_step.items() if re.fullmatch(r"[a-z]+", str(k))},
         "categories": dict(sorted(cats.items())),
         "unmapped_authors": len(unmapped) if isinstance(unmapped, (dict, list)) else int(unmapped or 0),
-        "layout_accepted": len(layout) if isinstance(layout, list) else int(layout or 0),
         "writer": "brain" if report.get("writer") == "brain" else "default",
         "retrieval_check": retrieval,
         "outcome": outcome,
@@ -181,7 +179,6 @@ def draft(report: dict, repo: str = "") -> dict:
         f"categories: {cats}",
         f"by_step: {steps}",
         f"unmapped_authors: {s['unmapped_authors']}",
-        f"layout_accepted: {s['layout_accepted']}",
         "```",
         "",
         "Category meanings are in docs/MIGRATION.md under \"Hold categories\". To reproduce, build a "
