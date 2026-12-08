@@ -1202,5 +1202,151 @@ class TestCouncilRound4Bundle(unittest.TestCase):
         self.assertFalse(report["retrieval_check"]["recall_ready"])
 
 
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound5(unittest.TestCase):
+    """Tech Council round 5 on dfd2612: one test per confirmed repro."""
+
+    def migrate(self, text, rel="/concepts/a.md"):
+        return m.migrate_text(rel, text, ctx())[0]
+
+    def test_b1_logs_with_html_blocks_are_held(self):
+        for body in ("# Log\n\n<!--\n- 2026-01-01: old\n- 2026-01-03: draft\n-->\n",
+                     "# Log\n\n<details>\n- 2026-01-01: a\n</details>\n"):
+            with self.assertRaisesRegex(m.Held, "HTML block", msg=body):
+                self.migrate(body, rel="/log.md")
+
+    def test_b1_own_comment_does_not_hold_a_rerun(self):
+        once = self.migrate("---\ntype: Log\ntitle: Log\n---\n# Log\n\n- 2026-01-01: a\n- 2026-01-02: b\n",
+                            rel="/log.md")
+        self.assertIn("<!-- x-sbc-legacy:", once)
+        self.assertEqual(self.migrate(once, rel="/log.md"), once)
+
+    def test_b2_multi_line_plain_strings_are_held(self):
+        text = ('---\ntype: Concept\ntitle: first line\n  second line\n'
+                'timestamp: "2026-01-01T00:00:00Z"\nauthor: grok-bot/news\n---\n')
+        with self.assertRaisesRegex(m.Held, "spelling would be lost: title"):
+            self.migrate(text)
+
+    def test_m2_undated_bullet_between_entries_is_held(self):
+        body = "# Log\n\n## 2026-01-01\n\n- 2026-01-01T01:00:00Z: a\n- note\n- 2026-01-01T02:00:00Z: b\n"
+        with self.assertRaisesRegex(m.Held, "undated bullet"):
+            self.migrate(body, rel="/log.md")
+
+    def test_m2_indented_continuation_stays_with_its_entry(self):
+        out = self.migrate("# Log\n\n- 2026-01-01: a\n  more\n- 2026-01-02: b\n", rel="/log.md")
+        self.assertIn("- 2026-01-01: a\n  more\n", out)
+
+    def test_m3_logs_that_differ_only_in_order_never_collide(self):
+        for fm in ("", "---\ntype: Log\ntitle: Log\n---\n"):
+            asc = self.migrate(fm + "# Log\n\n- 2026-01-01: a\n- 2026-01-02: b\n", rel="/log.md")
+            desc = self.migrate(fm + "# Log\n\n- 2026-01-02: b\n- 2026-01-01: a\n", rel="/log.md")
+            self.assertNotEqual(asc, desc)
+            self.assertIn('"_order": [[1, 0]]', asc)
+
+    def test_m3_runs(self):
+        self.assertEqual(m._runs([3, 2, 1, 0]), [[3, 0]])
+        self.assertEqual(m._runs([1, 0, 2, 3, 5]), [[1, 0], [2, 3], [5, 5]])
+
+    def test_m4_year_one_time_is_held_not_crashing(self):
+        text = "---\ntitle: a: b\ntype: Article\ntimestamp: 0001-01-01T00:00:00+01:00\n---\n"
+        with self.assertRaises(m.Held):
+            self.migrate(text)
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound5Bundle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.bundle = self.tmp / "knowledge"
+        (self.bundle / "concepts").mkdir(parents=True)
+        (self.bundle / "index.md").write_text("# B\n")
+        self.legacy = '---\ntype: Concept\ntitle: x\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: Grok Bot: X\n---\n\n# x\n'
+        self.x = self.bundle / "concepts" / "x.md"
+        self.x.write_text(self.legacy)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def interrupted(self):
+        def die(path, when):
+            if when == "after":
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            m.run(self.bundle, apply=True, now=NOW, fault=die)
+
+    def test_m4_year_one_time_does_not_stop_the_bundle(self):
+        (self.bundle / "concepts" / "y.md").write_text(
+            "---\ntitle: a: b\ntype: Article\ntimestamp: 0001-01-01T00:00:00+01:00\n---\n")
+        report = m.run(self.bundle, apply=False, now=NOW)
+        self.assertEqual((report["held"], report["changed"]), (1, 1))
+
+    def test_h1_stuck_tombstone_never_deletes_an_interrupted_journal(self):
+        self.interrupted()
+        backups = sorted(p.name for p in (self.bundle / m.JOURNAL / "files").iterdir())
+        (self.bundle / m.TOMBSTONE).mkdir()
+        (self.bundle / m.TOMBSTONE / "mine.txt").write_text("user data")
+        (self.bundle / "concepts" / "z.md").write_text(self.legacy.replace("title: x", "title: z"))
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertIn("not a migrate journal", report["error"])
+        self.assertTrue((self.bundle / m.TOMBSTONE / "mine.txt").exists())
+        self.assertEqual(sorted(p.name for p in (self.bundle / m.JOURNAL / "files").iterdir()), backups)
+
+    def test_m1_a_foreign_tombstone_is_never_deleted(self):
+        for make in (lambda p: p.mkdir() or (p / "notes.md").write_text("x"), lambda p: p.write_text("file")):
+            tomb = self.bundle / m.TOMBSTONE
+            make(tomb)
+            with self.assertRaisesRegex(m.Held, "not a migrate journal"):
+                m.recover(self.bundle)
+            report = m.run(self.bundle, apply=True, now=NOW)
+            self.assertIn("not a migrate journal", report["error"])
+            self.assertEqual(self.x.read_text(), self.legacy)
+            shutil.rmtree(tomb) if tomb.is_dir() else tomb.unlink()
+
+    def test_m1_a_foreign_journal_is_refused(self):
+        (self.bundle / m.JOURNAL).mkdir()
+        (self.bundle / m.JOURNAL / "notes.md").write_text("x")
+        with self.assertRaisesRegex(m.Held, "not a migrate journal"):
+            m.recover(self.bundle)
+        self.assertTrue((self.bundle / m.JOURNAL / "notes.md").exists())
+
+    def test_m5_marker_write_failure_rolls_back(self):
+        real = m._write_private
+
+        def full(path, data):
+            if Path(path).name == "committed.tmp":
+                raise OSError(28, "No space left on device")
+            return real(path, data)
+        with mock.patch.object(m, "_write_private", full):
+            report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertIn("could not record the commit", report["error"])
+        self.assertEqual(self.x.read_text(), self.legacy)
+        self.assertFalse((self.bundle / m.JOURNAL).exists())
+
+    def test_m6_unreadable_temp_does_not_stop_recover(self):
+        self.interrupted()
+        pid = json.loads((self.bundle / m.JOURNAL / "manifest.json").read_text())["pid"]
+        tmp = self.x.with_name(m._tmp_name(self.x, pid))
+        tmp.write_text("foreign")
+        real = Path.read_bytes
+
+        def deny(self_, *a, **kw):
+            if self_ == tmp:
+                raise PermissionError(13, "denied")
+            return real(self_, *a, **kw)
+        with mock.patch.object(Path, "read_bytes", deny):
+            result = m.recover(self.bundle)
+        self.assertEqual(len(result["restored"]), 1)
+        self.assertTrue(tmp.exists())
+        self.assertEqual(self.x.read_text(), self.legacy)
+
+    def test_f4_progress_entry_syncs_the_journal_directory(self):
+        synced = []
+        real = m._fsync_dir
+        with mock.patch.object(m, "_fsync_dir", lambda d: (synced.append(Path(d)), real(d))):
+            m.run(self.bundle, apply=True, now=NOW)
+        journal = self.bundle / m.JOURNAL
+        self.assertGreaterEqual(synced.count(journal), 2)  # manifest, then the progress entry
+
+
 if __name__ == "__main__":
     unittest.main()
