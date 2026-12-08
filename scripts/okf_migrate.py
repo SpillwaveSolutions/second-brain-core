@@ -75,7 +75,8 @@ import sbc_common as sbc  # noqa: E402
 
 MIGRATION_ACTOR = "okf-migrate/0.3"
 LEGACY_KEY = "x-sbc-legacy"
-STEPS = ("yaml", "index", "log", "trust", "edges", "lifecycle")
+STEPS = ("yaml", "index", "log", "trust", "edges", "lifecycle", "declare")
+DECLARED = "0.3"
 JOURNAL = ".okf-migrate-journal"
 TOMBSTONE = ".okf-migrate-journal.done"
 _OWN_COMMENT = re.compile(r"^<!-- x-sbc-legacy: \{.*\} -->$")  # the line this tool writes
@@ -1422,6 +1423,60 @@ class ConcurrentEdit(Exception):
     """A file changed between planning and writing."""
 
 
+_VERSION_LINE = re.compile(r"^okf_version:[^\n]*$", re.M)
+
+
+def _declare_root(bundle: Path, plans: list, changed: list, held: list, ctx: dict) -> dict:
+    """Declare okf_version "0.3" on the root index once every file conforms (#368).
+
+    Declaring 0.3 is a promise about every file (OKF v0.3 section 8.1), so it
+    happens only when no file is held. Only the okf_version line changes; the
+    rest of the root frontmatter and the body are kept as they are.
+    """
+    root = bundle / "index.md"
+    if held:
+        return {"declared": False, "reason": f"{len(held)} held files; fix them, then run apply again"}
+    if not root.is_file() or root.is_symlink():
+        return {"declared": False, "reason": "no root index.md"}
+    planned = next((i for i, plan in enumerate(plans) if plan[1] == "/index.md"), None)
+    if planned is not None:
+        text = plans[planned][3].decode("utf-8")
+    else:
+        raw = root.read_bytes()
+        text = raw.decode("utf-8")
+    block, body = split_frontmatter(text)
+    if block is None:
+        return {"declared": False, "reason": "the root index.md has no frontmatter"}
+    meta = yaml.safe_load(block) or {}
+    if not isinstance(meta, dict):
+        return {"declared": False, "reason": "the root index.md frontmatter is not a mapping"}
+    if meta.get("okf_version") == DECLARED:
+        return {"declared": True, "already": True}
+    if "okf_version" in meta and meta["okf_version"] not in ("0.2", 0.2):
+        return {"declared": False, "reason": f"unexpected okf_version {meta['okf_version']!r}; left as is"}
+    line = f'okf_version: "{DECLARED}"'
+    if _VERSION_LINE.search(block):
+        if len(_VERSION_LINE.findall(block)) != 1:
+            return {"declared": False, "reason": "okf_version appears more than once"}
+        new_block = _VERSION_LINE.sub(line, block)
+    else:
+        new_block = line + "\n" + block
+    new_text = text.replace(block, new_block, 1)
+    after = yaml.safe_load(split_frontmatter(new_text)[0]) or {}
+    expected = dict(meta, okf_version=DECLARED)
+    if after != expected or split_frontmatter(new_text)[1] != body:
+        return {"declared": False, "reason": "the declaration would change more than okf_version; left as is"}
+    if planned is not None:
+        path, rel, raw, _new, mode = plans[planned]
+        plans[planned] = (path, rel, raw, new_text.encode("utf-8"), mode)
+        record = next(r for r in changed if r["path"] == "/index.md")
+        record["steps"].append("declare")
+    else:
+        plans.append((root, "/index.md", raw, new_text.encode("utf-8"), _mode(root)))
+        changed.append({"path": "/index.md", "steps": ["declare"], "notes": []})
+    return {"declared": True, "planned": True}
+
+
 def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fault=None,
         first: bool = False) -> dict:
     """Plan every file, then (with apply) write them all or none.
@@ -1473,6 +1528,9 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         plans.append((path, rel, raw, new.encode("utf-8"), _mode(path)))
         if first:
             break
+    declare = _declare_root(bundle, plans, changed, held, ctx) if "declare" in ctx["steps"] and not first else None
+    if declare and declare.get("planned"):
+        by_step.update(["declare"])
     report = {
         "bundle": str(bundle),
         "applied": False,
@@ -1485,6 +1543,8 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         "changes": changed,
         "holds": held,
     }
+    if declare is not None:
+        report["declare"] = {k: v for k, v in declare.items() if k != "planned"}
     if first:
         report["quick"] = True
         return report

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Declare OKF v0.3 (planning-board #368). `init-bundle` writes a new root
+  `index.md` with `okf_version: "0.3"` and `license: MIT` (`--license` to
+  change it). On an existing bundle it keeps the root frontmatter and body
+  and fills only missing keys; it never raises the version. The migration
+  has a `declare` step that sets the root to `"0.3"` once no file is held.
+  The sample bundle declares `"0.3"` with an MIT license.
+
 ## 0.4.0 (2026-12-08)
 
 OKF v0.3 release. What changes for you:

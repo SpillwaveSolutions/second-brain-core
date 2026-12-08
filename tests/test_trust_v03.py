@@ -93,6 +93,21 @@ class Writers(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("outside the bundle", r.stdout)
 
+    def test_368_init_declares_and_keeps_root_frontmatter(self):
+        root = self.bundle / "index.md"
+        meta = parse_frontmatter(root.read_text())[0]
+        self.assertEqual((meta["okf_version"], meta["license"]), ("0.3", "MIT"))
+        self.assertIn('okf_version: "0.3"', root.read_text())
+        root.write_text('---\nokf_version: "0.2"\ntitle: Mine\nx-team-note: keep\n---\n\n# Mine\n\nMy body.\n')
+        r = cli("init-bundle", "--bundle", str(self.bundle), "--title", "Other", "--catalogs", "concepts")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        meta, body = parse_frontmatter(root.read_text())
+        self.assertEqual(meta["okf_version"], "0.2")  # never raised by init
+        self.assertEqual(meta["title"], "Mine")
+        self.assertEqual(meta["x-team-note"], "keep")
+        self.assertEqual(meta["description"], "Other")  # only a missing key is filled
+        self.assertIn("My body.", body)
+
     def test_round12_verify_accepts_verified_null(self):
         """Tech Council round 12 F2: verified: null means no review yet."""
         dest = self.bundle / "concepts" / "a.md"

@@ -790,16 +790,30 @@ def cmd_move(args) -> int:
 def cmd_init(args) -> int:
     bundle = resolve_bundle(args.bundle)
     catalogs = args.catalogs.split(",") if args.catalogs else []
-    write_concept(
-        bundle / "index.md",
-        {
-            "okf_version": "0.2",
-            "title": args.title,
-            "description": args.description or args.title,
-            "timestamp": now_iso(),
-        },
-        f"# {args.title}\n\nShared second-brain bundle. Progressive disclosure starts here.\n",
-    )
+    root = bundle / "index.md"
+    if root.exists():
+        # OKF v0.3 section 8.1: keep the root frontmatter on regeneration. Only
+        # missing keys are filled; okf_version is never raised here, because
+        # declaring "0.3" is a promise about every file (okf_migrate declares
+        # it once nothing is held, #368).
+        meta, body = parse_frontmatter(root.read_text(encoding="utf-8"))
+        missing = {"title": args.title, "description": args.description or args.title}
+        filled = {k: v for k, v in missing.items() if meta.get(k) in (None, "")}
+        if filled:
+            meta.update(filled)
+            write_concept(root, meta, body)
+    else:
+        write_concept(
+            root,
+            {
+                "okf_version": "0.3",
+                "title": args.title,
+                "description": args.description or args.title,
+                "license": args.license,
+                "timestamp": now_iso(),
+            },
+            f"# {args.title}\n\nShared second-brain bundle. Progressive disclosure starts here.\n",
+        )
     if not (bundle / "log.md").exists():
         append_log(bundle, "bundle initialized")
     for cat in catalogs:
@@ -1233,6 +1247,7 @@ def main():
     i.add_argument("--title", default="Second Brain")
     i.add_argument("--description", default="")
     i.add_argument("--catalogs", default="")
+    i.add_argument("--license", default="MIT", help="SPDX license for a new bundle (default MIT)")
 
     w = sub.add_parser("write")
     w.add_argument("--bundle", default="")

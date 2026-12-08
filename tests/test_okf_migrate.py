@@ -341,12 +341,39 @@ class TestBundleRun(unittest.TestCase):
         self.assertEqual(plan.returncode, 0, plan.stdout)
         self.assertEqual({p: p.read_bytes() for p in self.bundle.rglob("*.md")}, before, "plan must not write")
         report = json.loads(plan.stdout)
-        self.assertEqual(report["by_step"], {"edges": 1, "index": 1, "log": 1, "trust": 2, "yaml": 1})
+        self.assertEqual(report["by_step"], {"declare": 1, "edges": 1, "index": 1, "log": 1, "trust": 2, "yaml": 1})
         applied = self.cli("apply")
         self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
         self.assertTrue(json.loads(applied.stdout)["retrieval_check"]["ok"])
         self.assertEqual(self.cli("detect").returncode, 0)
         self.assertFalse(list(self.bundle.rglob("*.tmp")))
+        self.assertIn('okf_version: "0.3"\n', (self.bundle / "index.md").read_text())
+        rerun = json.loads(self.cli("plan").stdout)
+        self.assertEqual(rerun["changed"], 0)
+        self.assertEqual(rerun["declare"], {"declared": True, "already": True})
+
+    def test_368_held_file_blocks_the_declaration(self):
+        (self.bundle / "concepts" / "c.md").write_text("---\ntype: Concept\ntitle: C\n")  # never closes
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertEqual(report["held"], 1)
+        self.assertFalse(report["declare"]["declared"])
+        self.assertNotIn("declare", report["by_step"])
+        self.assertNotIn('okf_version: "0.3"', (self.bundle / "index.md").read_text())
+
+    def test_368_declare_changes_only_the_version_line(self):
+        root = self.bundle / "index.md"
+        root.write_text('---\nokf_version: "0.2"\ntitle: T\ndescription: D\nlicense: MIT\n'
+                        'timestamp: "2026-01-01T00:00:00Z"\nx-team-note: keep\n---\n\n# T\n\nBody kept.\n')
+        m.run(self.bundle, apply=True, now=NOW)
+        self.assertEqual(root.read_text(), '---\nokf_version: "0.3"\ntitle: T\ndescription: D\nlicense: MIT\n'
+                         'timestamp: "2026-01-01T00:00:00Z"\nx-team-note: keep\n---\n\n# T\n\nBody kept.\n')
+
+    def test_368_unknown_version_is_left_alone(self):
+        root = self.bundle / "index.md"
+        root.write_text('---\nokf_version: "1.0"\ntitle: T\n---\n\n# T\n')
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertFalse(report["declare"]["declared"])
+        self.assertIn('okf_version: "1.0"', root.read_text())
 
     def test_retrieval_snapshot_matches_before_and_after(self):
         before = m.retrieval_view(self.bundle, legacy=True)
