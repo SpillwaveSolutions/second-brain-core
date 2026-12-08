@@ -1381,7 +1381,7 @@ class TestCouncilRound6(unittest.TestCase):
         for body in ("# Log\n\n- 2026-01-01: a\u2028b\n- 2026-01-02: c\n",
                      "# Log\r\n\r\n- 2026-01-01: a\r\n- 2026-01-02: b\r\n",
                      "# Log\n\n- 2026-01-01: a\rb\n- 2026-01-02: c\n"):
-            with self.assertRaisesRegex(m.Held, "line breaks", msg=repr(body)):
+            with self.assertRaisesRegex(m.Held, "line break", msg=repr(body)):
                 self.migrate(body, rel="/log.md")
         with self.assertRaisesRegex(m.Held, "line breaks"):
             self.migrate("---\ntype: Index\ntitle: c\n---\n\n# c\n\na\u2028b\n", rel="/c/index.md")
@@ -1525,6 +1525,89 @@ class TestCouncilRound6Bundle(unittest.TestCase):
         with mock.patch.object(m, "_fsync_dir", spy_sync), mock.patch.object(m.os, "replace", spy_replace):
             m.run(self.bundle, apply=True, now=NOW)
         self.assertEqual(events[:2], ["sync", "replace"])
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound7(unittest.TestCase):
+    """Tech Council round 7 on 401e14c: one test per confirmed repro."""
+
+    def migrate(self, text, rel="/concepts/a.md"):
+        return m.migrate_text(rel, text, ctx())[0]
+
+    def test_b1_l6_odd_separators_in_frontmatter_are_held(self):
+        for sep in ("\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029"):
+            text = f"---\ntype: Article\ntitle: T\ntimestamp: 2026-01-01\nauthor: A: B{sep}\n---\n"
+            with self.assertRaisesRegex(m.Held, "line separator", msg=repr(sep)):
+                self.migrate(text)
+
+    def test_b2_whitespace_only_body_survives(self):
+        for body in ("\u00a0\n", "\t\n", "  \n"):
+            out = self.migrate("---\ntype: Article\ntitle: T\nverified: false\n---\n" + body)
+            self.assertTrue(out.endswith(body), repr(out))
+
+    def test_m1_bare_cr_is_held_everywhere(self):
+        for text, rel in (("---\rtype: Index\rtitle: A: B\r---\r# A\r", "/c/index.md"),
+                          ("---\ntype: Article\ntitle: T\nverified: true\n---\na\rb\n", "/concepts/a.md"),
+                          ("# Log\r\r- 2026-01-01: a\r", "/log.md")):
+            with self.assertRaisesRegex(m.Held, "bare CR", msg=repr(text)):
+                self.migrate(text, rel=rel)
+
+    def test_m2_one_space_sibling_bullet_is_held(self):
+        body = "# Log\n\n- 2026-01-01T01:00:00Z: a\n - note\n- 2026-01-01T02:00:00Z: b\n"
+        with self.assertRaisesRegex(m.Held, "undated text"):
+            self.migrate(body, rel="/log.md")
+
+    def test_m2_nested_bullet_stays_with_its_entry(self):
+        out = self.migrate("# Log\n\n- 2026-01-01: a\n  - sub\n- 2026-01-02: b\n", rel="/log.md")
+        self.assertIn("- 2026-01-01: a\n  - sub\n", out)
+
+
+@unittest.skipIf(m is None, "PyYAML is required")
+class TestCouncilRound7Bundle(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.bundle = self.tmp / "knowledge"
+        (self.bundle / "concepts").mkdir(parents=True)
+        (self.bundle / "index.md").write_text("# B\n")
+        (self.bundle / "concepts" / "x.md").write_text(
+            '---\ntype: Concept\ntitle: x\ntimestamp: "2026-01-01T00:00:00Z"\nauthor: Grok Bot: X\n---\n\n# x\n')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def test_m3_tombstone_delete_waits_for_a_durable_rename(self):
+        tomb = self.bundle / m.TOMBSTONE
+        (tomb / "files").mkdir(parents=True)
+        events = []
+        real_sync, real_rmtree = m._fsync_dir, m.shutil.rmtree
+        with mock.patch.object(m, "_fsync_dir", lambda d: (events.append(("sync", Path(d))), real_sync(d))), \
+                mock.patch.object(m.shutil, "rmtree", lambda p, *a, **k: (events.append(("rm", Path(p))),
+                                                                          real_rmtree(p, *a, **k))):
+            m._clear_tombstone(self.bundle)
+        self.assertEqual(events[:2], [("sync", self.bundle), ("rm", tomb)])
+
+    def test_l3_cleanup_warning_exits_nonzero(self):
+        script = (
+            "import sys, runpy; sys.path.insert(0, %r)\n"
+            "import okf_migrate as m\n"
+            "def boom(*a, **k): raise OSError(5, 'I/O error')\n"
+            "m._discard_journal = boom\n"
+            "sys.argv = ['okf_migrate.py', 'apply', '--bundle', %r, '--now', %r]\n"
+            "sys.exit(m.main())\n") % (str(SCRIPT.parent), str(self.bundle), NOW)
+        out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 3, out.stdout + out.stderr)
+        self.assertIn("run recover", json.loads(out.stdout)["warning"])
+
+    def test_l4_recover_reports_a_cleanup_os_error(self):
+        def die(path, when):
+            if when == "after":
+                raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            m.run(self.bundle, apply=True, now=NOW, fault=die)
+        with mock.patch.object(m, "_discard_journal", side_effect=OSError(5, "I/O error")):
+            result = m.recover(self.bundle)
+        self.assertEqual(len(result["restored"]), 1)
+        self.assertTrue(result["refused"])
+
 
 if __name__ == "__main__":
     unittest.main()
