@@ -15,8 +15,11 @@
   a restore and delete the backups; a file it cannot account for is refused
   and the journal kept. `write` over invalid frontmatter keeps exit 2 and
   the repair hint, refuses an `x-sbc-legacy` that is not a mapping, and
-  `verify` accepts `verified: null` again. A title of `0` passes validate
-  and shows in pack summaries.
+  `verify` accepts `verified: null` again. A title of `0` shows in pack
+  summaries; `validate` still asks for the quoted spelling `"0"`, since old
+  readers read it as text. Round 13: `recover` survives a damaged progress
+  record and its refusal says how to clear an edit; a review time with an
+  offset is converted to UTC before a later edit is stamped after it.
 - Tech Council round 11 on e816d4d (#363). The journal writes an empty
   progress record before its manifest, so `recover` can tell a run that
   replaced nothing from one whose progress was removed by hand; in that
