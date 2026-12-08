@@ -40,10 +40,14 @@ python3 scripts/okf_migrate.py recover --bundle knowledge  # only after an inter
    a warning to run `recover`, which finishes the cleanup (exit 3).
 
 If the process is killed mid-run, the journal stays. `apply` refuses to run
-over it (exit 4). `recover` looks only at files the run had started to
-replace. It restores a file only if it still holds the migrated bytes and
-its backup matches the manifest checksum; anything else is refused and the
-journal is kept. A leftover temp file is deleted only when its bytes are the
+over it (exit 4). `recover` checks every file in the manifest (the progress
+record is only a hint, since it can be edited by hand). It restores a
+file only if it still holds the migrated bytes and its backup matches the manifest checksum; anything else is refused and the
+journal is kept. If you edited a file after the crash that the run never
+reached, `recover` refuses it too, because it cannot tell your edit from a
+damaged migration: revert the edit and run `recover` again, or, once every
+other file reports restored, delete `.okf-migrate-journal` by hand. A
+leftover temp file is deleted only when its bytes are the
 run's new bytes; any other file at that name is left alone. A run killed
 before the manifest was published replaced nothing, so `recover` just
 removes the partial journal. A second `apply` changes nothing, and still
