@@ -24,15 +24,15 @@ python3 scripts/okf_migrate.py recover --bundle knowledge  # only after an inter
    compared with what the legacy reader saw (`retrieval_check`).
 4. On any error, or any retrieval difference, every file is restored from
    the journal and the report carries `rollback`. On success a `committed`
-   marker is published by rename, every touched directory is synced, and
-   the journal is renamed to `.okf-migrate-journal.done` before it is
-   deleted. A cut cleanup therefore leaves the whole journal (which
-   `recover` sees as committed) or a tombstone (which `apply` and `recover`
-   delete), never a journal with some backups gone. Neither command deletes a journal or
+   marker is published by rename, every touched directory is synced, and the
+   journal is renamed to `.okf-migrate-journal.done` before it is deleted. A
+   cut cleanup therefore leaves the whole journal (which `recover` sees as
+   committed) or a tombstone (which `apply` and `recover` delete), never a
+   journal with some backups gone. Neither command deletes a journal or
    tombstone that holds anything this tool does not write; it stops instead.
-   If the `committed` marker cannot be written, the run rolls back. Once
-   it is written, the run counts as applied; a later cleanup failure only
-   adds a warning to run `recover`, which finishes the cleanup (exit 3).
+   If the `committed` marker cannot be written, the run rolls back. Once it
+   is written, the run counts as applied; a later cleanup failure only adds
+   a warning to run `recover`, which finishes the cleanup (exit 3).
 
 If the process is killed mid-run, the journal stays. `apply` refuses to run
 over it (exit 4). `recover` looks only at files the run had started to
@@ -77,18 +77,19 @@ own reader.
 - **Other authored YAML** is authoritative, as long as rewriting it keeps
   every plain value's spelling. A plain `007`, `0x1F` or `yes` would come
   back as `7`, `31` or `true`; the writer may have been given the string, so
-  the record is held. `~`, `Null` and `NULL` count as spellings too. Explicit YAML tags (`!!int "007"`)
-  are held. When YAML fails and the line reader is used, it must agree with
-  the old hand-written reader (`- urn:x` was a map there), or the record is
-  held. A plain string that spans lines is held, since the
-  rewrite would fold it into one line. A bare number such as `42` stays a
-  number: the old brain writer spelled the string "42" and the number 42
-  the same way, but every old reader read it as a number, so the migration
-  keeps that reading. A non-ASCII space at the edge of a value read by the
-  line reader is held, since that reader strips it. Blank lines and a body
-  of only line breaks are normalized (readers ignore them); a page with a
-  bare CR line break is held even if nothing else would change. When YAML fails, the line parser the old readers fell
-  back to is used, which is how `author: Grok Bot: Articles` was read.
+  the record is held. `~`, `Null` and `NULL` count as spellings too.
+  Explicit YAML tags (`!!int "007"`) are held. When YAML fails and the line
+  reader is used, it must agree with the old hand-written reader (`- urn:x`
+  was a map there), or the record is held. A plain string that spans lines
+  is held, since the rewrite would fold it into one line. A bare number such
+  as `42` stays a number: the old brain writer spelled the string "42" and
+  the number 42 the same way, but every old reader read it as a number, so
+  the migration keeps that reading. A non-ASCII space at the edge of a value
+  read by the line reader is held, since that reader strips it. Blank lines
+  and a body of only line breaks are normalized (readers ignore them); a
+  page with a bare CR line break is held even if nothing else would change.
+  When YAML fails, the line parser the old readers fell back to is used,
+  which is how `author: Grok Bot: Articles` was read.
 
 ## Nothing is lost
 
