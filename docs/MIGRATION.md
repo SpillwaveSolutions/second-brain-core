@@ -32,7 +32,9 @@ replace. It restores a file only if it still holds the migrated bytes and
 its backup matches the manifest checksum; anything else is refused and the
 journal is kept. A run killed before the manifest was published replaced
 nothing, so `recover` just removes the partial journal. A second `apply`
-changes nothing, and still reports `retrieval_check.recall_ready`; `apply`
+changes nothing, and still reports `retrieval_check.recall_ready`. One
+`apply` or `recover` runs per bundle at a time (`.okf-migrate.lock`), and
+every written file must pass the canonical reader; `apply`
 exits 1 when files are held or recall cannot read the whole bundle.
 
 ## Steps
@@ -65,10 +67,13 @@ own reader.
   from working-knowledge's `brain.py`. That writer kept tags and links in
   separate fields and wrote every other value as a string (booleans only for
   `verified`/`generated`). With the flag, plain values YAML typed as
-  numbers, dates, nulls or booleans get their source spelling back. The
-  flag does not choose list boundaries: two different tag lists (`["a\n  -
-  b"]` and `["a", "b"]`) left the same bytes, so a record Core's repair
-  holds because of its lists stays held.
+  numbers, dates, nulls or booleans get their source spelling back. Any
+  other value whose spelling would change is still held. brain.py left
+  newlines unquoted, so two different tag lists (`["a\n  - b"]` and
+  `["a", "b"]`) left the same bytes: with the flag, a list whose items are
+  not all quoted is held. Use the flag only for records the default holds
+  for spelling; on a whole Working Knowledge bundle the default holds far
+  fewer files.
 - **Other authored YAML** is authoritative, as long as rewriting it keeps
   every plain value's spelling. A plain `007`, `0x1F` or `yes` would come
   back as `7`, `31` or `true`; the writer may have been given the string, so
@@ -85,7 +90,13 @@ Before a file is written, two checks run:
    under `x-sbc-legacy`. YAML comments are kept there too. Body lines are
    compared as a multiset, so a log or index rewrite cannot drop a line.
 
-Also held, never guessed: duplicate keys (YAML keeps only the last), a
+Also held, never guessed: symbolic links, files with a byte order mark,
+YAML anchors and aliases, keys that are not plain strings (`yes` and `true`
+are one key to YAML 1.1), escaped surrogates, flow collections the old line
+reader kept as text, YAML comments on index and log pages, a body line that
+an added heading or description would duplicate, impossible log dates,
+trust fields that are not `{by, at}` events with a valid ISO 8601 extended
+date (a verified event needs an actor id), duplicate keys (YAML keeps only the last), a
 value that `x-sbc-legacy` already holds differently, and `verified: true`
 next to a timestamp that is not a valid date (a verified event is never
 written without a valid date). Explicit nulls are listed under
@@ -114,6 +125,6 @@ writes a `human:` actor.
 A copy of a 2,513-file working bundle (not published), counts only. Without
 `--writer brain`: 2,269 files change, 241 held (219 with tags and links
 that bytes alone cannot prove, 16 ambiguous title spellings, 6 duplicate
-`rel` keys). `--writer brain` gives the same counts since it no longer
-chooses list boundaries. The retrieval check passes and a rerun changes
+`rel` keys). `--writer brain` holds 2,454, since it cannot prove list
+boundaries, so the live run uses the default. The retrieval check passes and a rerun changes
 nothing. The held files stay byte for byte and are listed for tickets.
