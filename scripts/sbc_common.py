@@ -662,7 +662,13 @@ def cmd_verify(args) -> int:
     bundle = resolve_bundle(args.bundle)
     dest = bundle / args.path.lstrip("/")
     meta, body = parse_frontmatter(dest.read_text(encoding="utf-8"))
-    events = meta.get("verified") if isinstance(meta.get("verified"), list) else []
+    current = meta.get("verified")
+    if current not in (None, []) and not isinstance(current, list):
+        # A legacy value (true, a note) is never overwritten; migrate it first (#363).
+        print(json.dumps({"ok": False, "error": "verified holds a legacy value",
+                          "hint": "run okf_migrate.py apply, which keeps it under x-sbc-legacy"}))
+        return 1
+    events = list(current or [])
     events.append({"by": by, "at": now_iso()})
     meta["verified"] = events
     write_concept(dest, meta, body)

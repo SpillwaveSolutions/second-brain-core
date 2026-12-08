@@ -53,6 +53,17 @@ class Writers(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return parse_frontmatter((self.bundle / "concepts" / "a.md").read_text())[0]
 
+    def test_verify_never_overwrites_a_legacy_verified_value(self):
+        """Tech Council round 9 B2: true or a note is kept, not replaced."""
+        dest = self.bundle / "concepts" / "a.md"
+        for value in ("true", '"reviewed by Ann in March"'):
+            dest.write_text(f"---\ntype: Concept\ntitle: A\nverified: {value}\n---\n\n# A\n")
+            before = dest.read_text()
+            r = cli("verify", "--bundle", str(self.bundle), "--path", "/concepts/a.md")
+            self.assertEqual(r.returncode, 1, r.stdout)
+            self.assertIn("legacy value", json.loads(r.stdout)["error"])
+            self.assertEqual(dest.read_text(), before)
+
     def test_index_and_log_have_no_frontmatter(self):
         self.assertTrue((self.bundle / "concepts" / "index.md").read_text().startswith("# Concepts\n"))
         log = (self.bundle / "log.md").read_text()
