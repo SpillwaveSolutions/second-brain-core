@@ -1909,6 +1909,27 @@ class TestCouncilRound11Bundle(unittest.TestCase):
         self.assertTrue((self.bundle / m.JOURNAL / "files" / "0.orig").exists())
         self.assertEqual(self.files[1].read_text(), self.legacy.format(t="b"))
 
+    def test_round12_b1_emptied_progress_still_restores_every_file(self):
+        self.interrupted()
+        (self.bundle / m.JOURNAL / "progress").write_bytes(b"")
+        result = m.recover(self.bundle)
+        self.assertEqual(result["refused"], [])
+        self.assertEqual(sorted(result["restored"]), ["/concepts/a.md", "/concepts/b.md"])
+        for f in self.files:
+            self.assertEqual(f.read_text(), self.legacy.format(t=f.name[0]))
+        self.assertFalse((self.bundle / m.JOURNAL).exists())
+
+    def test_round12_b1_cli_recover_with_emptied_progress(self):
+        self.interrupted()
+        (self.bundle / m.JOURNAL / "progress").write_bytes(b"")
+        self.files[0].write_text("a person edited this\n")
+        r = subprocess.run([sys.executable, str(SCRIPT), "recover", "--bundle", str(self.bundle)],
+                           capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(self.files[1].read_text(), self.legacy.format(t="b"))
+        self.assertEqual(self.files[0].read_text(), "a person edited this\n")
+        self.assertTrue((self.bundle / m.JOURNAL / "files" / "0.orig").exists())
+
     def test_b1_empty_progress_exists_before_the_manifest(self):
         seen = {}
         real = m.os.replace
