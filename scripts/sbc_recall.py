@@ -16,7 +16,7 @@ def recall(bundle, subject, unit):
     concepts = {c["path"]: c for c in iter_concepts(bundle)}
     matches = {}
     for path, concept in sorted(concepts.items()):
-        if not is_current(concept["meta"]):  # deprecated or unknown words (OKF 5.4, #366)
+        if not is_current(concept["meta"]):  # deprecated or unknown words (OKF 5.4, #366); lists never crash
             continue
         file = concept["file"]
         if not file.resolve().is_relative_to(bundle):
