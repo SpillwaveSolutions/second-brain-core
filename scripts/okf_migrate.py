@@ -78,6 +78,7 @@ LEGACY_KEY = "x-sbc-legacy"
 STEPS = ("yaml", "index", "log", "trust", "edges", "lifecycle")
 JOURNAL = ".okf-migrate-journal"
 TOMBSTONE = ".okf-migrate-journal.done"
+_OWN_COMMENT = re.compile(r"^<!-- x-sbc-legacy: \{.*\} -->$")  # the line this tool writes
 ACTOR_RE = re.compile(r"^([^\s/:]+/\S+|[A-Za-z][A-Za-z0-9+.-]*:\S+)$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _OPEN = re.compile(r"^---[ \t]*\r?(?:\n|\Z)")  # as sbc._OPENING_FENCE (F1)
@@ -314,7 +315,7 @@ def _valid_moment(value) -> bool:
             _dt.date.fromisoformat(text)
         else:
             _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
+    except (ValueError, OverflowError):
         return False
     return bool(text)
 
@@ -488,6 +489,20 @@ def _no_old_comment(body: str) -> None:
         raise Held(f"body already holds an {LEGACY_KEY} comment")
 
 
+def _runs(seq: list[int]) -> list[list[int]]:
+    """Compress a permutation into [first, last] runs that step by +1 or -1."""
+    runs: list[list[int]] = []
+    for x in seq:
+        if runs:
+            a, b = runs[-1]
+            step = (b > a) - (b < a)
+            if (step == 0 and abs(x - b) == 1) or (step and x == b + step):
+                runs[-1][1] = x
+                continue
+        runs.append([x, x])
+    return runs
+
+
 def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
     """#364: log.md has no frontmatter and dated headings, newest first."""
     extra = set(meta) - _LOG_KEYS
@@ -496,6 +511,8 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
     lines = body.splitlines()
     if any(re.match(r"^ {0,3}(```|~~~)", ln) for ln in lines):
         raise Held("log has a code fence; entries inside it are not log entries")  # B3
+    if any(re.match(r"^\s*<(!--|[A-Za-z])", ln) and not _OWN_COMMENT.match(ln) for ln in lines):
+        raise Held("log has an HTML block or comment; entries inside it are not log entries")  # B-1
     title_line = None
     k = 0
     while k < len(lines) and not lines[k].strip():
@@ -533,6 +550,10 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
             # Undated text that opens a day stays at the top of that day (F3).
             entries.append((section_date, section_date + "~", [line]))
         elif entries:
+            if re.match(r"^[-*+] ", line) and section_date and entries[-1][0] == section_date:
+                # Between two entries it belongs to neither for sure; the
+                # newest-first sort would move it (M-2).
+                raise Held("log has an undated bullet after a dated entry")
             entries[-1][2].append(line)
         else:
             preamble.append(line)
@@ -552,6 +573,7 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
     # Newest first. Python's sort is stable with reverse=True, so entries with
     # the same date keep their order and a second run is byte-identical.
     order = sorted(range(len(entries)), key=lambda n: entries[n][1], reverse=True)
+    moved = _runs(order) if order != list(range(len(entries))) else None
     for n in order:
         by_date.setdefault(entries[n][0], []).append(entries[n][2])
     out = [title_line, ""]
@@ -570,7 +592,12 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
         out.append("")
     text = "\n".join(out).rstrip("\n") + "\n"
     # Every original heading is written again (N3), so none is dropped.
-    return text, added, [], _leftover(meta, text)
+    leftover = _leftover(meta, text)
+    if moved:
+        # Where each entry came from, as runs of input positions, so logs that
+        # differ only in order never give the same page (M-3).
+        leftover["_order"] = moved
+    return text, added, [], leftover
 
 
 # ---------------------------------------------------------------- one file
@@ -629,6 +656,8 @@ def lost_spellings(block: str) -> list[tuple[tuple, str]]:
                 walk(v, path + (n,))
         elif isinstance(node, yaml.ScalarNode) and node.style is None:
             if node.tag == "tag:yaml.org,2002:str":
+                if node.start_mark.line != node.end_mark.line:
+                    out.append((path, node.value))  # folded lines would be rewritten as one (B-2)
                 return
             if node.tag == "tag:yaml.org,2002:null":
                 if node.value not in ("", "null"):  # ~, Null, NULL (Tech Council C5)
@@ -741,8 +770,13 @@ def _check_line_values(meta: dict, block: str) -> None:
             continue  # YAML cannot read it at all: the line reader's text is the only reading
         value = seen.get("v") if isinstance(seen, dict) else None
         if isinstance(value, (_dt.date, _dt.datetime)) and isinstance(decoded, str) and \
-                not nested and _valid_moment(decoded) and _stamp(value) == _stamp_text(decoded):
-            continue  # a bare timestamp names the same instant either way (F7)
+                not nested and _valid_moment(decoded):
+            try:
+                same = _stamp(value) == _stamp_text(decoded)
+            except (OverflowError, ValueError):
+                raise Held(f"legacy line {number}: a time that cannot be normalized") from None  # M-4
+            if same:
+                continue  # a bare timestamp names the same instant either way (F7)
         if not (isinstance(seen, dict) and value == decoded):
             raise Held(f"legacy line {number}: YAML would read {raw[:30]!r} as something else")
 
@@ -801,9 +835,9 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
 
     if block is None:
         if is_log and "log" in steps and re.search(r"^[-*] +\d{4}-\d{2}-\d{2}", body, re.M):
-            new_body, added, dropped, _ = step_log({}, body)
+            new_body, added, dropped, leftover = step_log({}, body)
             if new_body != body:
-                new_body = _with_comment(new_body, {}, added)  # F3: say what was made up
+                new_body = _with_comment(new_body, leftover, added)  # F3, M-3: say what changed
                 _check_body(body, new_body, added, dropped)
                 record["steps"].append("log")
                 return new_body, record
@@ -1122,10 +1156,35 @@ def _mark_started(journal: Path, n: int) -> None:
         _fsync_dir(journal)  # the progress entry itself must survive a power cut (C6)
 
 
+_JOURNAL_NAMES = {"files", "manifest.json", "manifest.json.tmp", "progress", "committed", "committed.tmp"}
+
+
+def _is_our_journal(path: Path) -> bool:
+    """A real directory holding only what this tool writes (M-1)."""
+    if path.is_symlink() or not path.is_dir():
+        return False
+    for entry in path.iterdir():
+        if entry.name not in _JOURNAL_NAMES or entry.is_symlink():
+            return False
+        if entry.name == "files":
+            if not entry.is_dir():
+                return False
+            for f in entry.iterdir():
+                if f.is_symlink() or not f.is_file() or not re.fullmatch(r"\d+\.orig", f.name):
+                    return False
+        elif not entry.is_file():
+            return False
+    return True
+
+
 def _clear_tombstone(bundle: Path) -> None:
+    """Delete a retired journal, and only one this tool could have made."""
     tomb = bundle / TOMBSTONE
-    if tomb.is_dir() and not tomb.is_symlink():
-        shutil.rmtree(tomb)
+    if not os.path.lexists(tomb):
+        return
+    if not _is_our_journal(tomb):
+        raise Held(f"{TOMBSTONE} is not a migrate journal: move it out of the bundle first")
+    shutil.rmtree(tomb)
 
 
 def _discard_journal(bundle: Path, journal: Path, parents=()) -> None:
@@ -1158,8 +1217,10 @@ def recover(bundle: Path) -> dict:
     """
     _clear_tombstone(bundle)
     journal = bundle / JOURNAL
-    if not journal.exists():
+    if not os.path.lexists(journal):
         return {"journal": False, "restored": [], "refused": []}
+    if not _is_our_journal(journal):
+        raise Held(f"{JOURNAL} is not a migrate journal: move it out of the bundle first")
     manifest = journal / "manifest.json"
     if _committed(journal):
         _discard_journal(bundle, journal)  # the run finished; only its cleanup was cut short
@@ -1178,7 +1239,11 @@ def recover(bundle: Path) -> dict:
         path = bundle / entry["path"].lstrip("/")
         base = _tmp_name(path, data.get("pid", -1))
         for tmp in [path.with_name(base), *path.parent.glob(glob.escape(base[:-4]) + "-*.tmp")]:
-            if tmp.is_file() and not tmp.is_symlink() and _sha(tmp.read_bytes()) == entry["new"]:
+            try:
+                ours = tmp.is_file() and not tmp.is_symlink() and _sha(tmp.read_bytes()) == entry["new"]
+            except OSError:
+                ours = False  # unreadable: not provably ours, so leave it (M-6)
+            if ours:
                 tmp.unlink()  # only a temp file with this run's exact bytes (O4)
     progress = journal / "progress"
     started = set()
@@ -1251,7 +1316,8 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
             if first:
                 break
             continue
-        except (UnicodeError, yaml.YAMLError, OSError, sbc.FrontmatterError, RecursionError) as exc:
+        except (UnicodeError, yaml.YAMLError, OSError, sbc.FrontmatterError, RecursionError,
+                OverflowError, ValueError) as exc:  # a year-1 time with an offset overflows (M-4)
             held.append({"path": rel, "reason": f"{type(exc).__name__}: {str(exc).splitlines()[0][:120]}"})
             if first:
                 break
@@ -1293,7 +1359,11 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
     repaired = {r["path"]: set(r.get("repaired") or []) for r in changed}
     before = retrieval_view(bundle, legacy=True)
     try:
-        _clear_tombstone(bundle)
+        _clear_tombstone(bundle)  # outside the try below: its cleanup removes the journal (H-1)
+    except (Held, OSError) as exc:
+        report["error"] = str(exc)
+        return report
+    try:
         journal = _journal_open(bundle, plans)
     except Held as exc:
         report["error"] = str(exc)
@@ -1327,9 +1397,14 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
     # Publish "committed" before the backups go, so an interrupted cleanup
     # is finished by recover, never rolled back half way (O2).
     # The marker is published by rename, so it is whole or absent (F6).
-    _write_private(journal / "committed.tmp", b"ok\n")
-    os.replace(journal / "committed.tmp", journal / "committed")
-    _fsync_dir(journal)
+    try:
+        _write_private(journal / "committed.tmp", b"ok\n")
+        os.replace(journal / "committed.tmp", journal / "committed")
+        _fsync_dir(journal)
+    except Exception as exc:  # no commit recorded: roll back, like any other failure (M-5)
+        report["error"] = f"could not record the commit: {type(exc).__name__}: {exc}"
+        report["rollback"] = recover(bundle)
+        return report
     _discard_journal(bundle, journal, {p[0].parent for p in plans})
     report["applied"] = True
     return report
