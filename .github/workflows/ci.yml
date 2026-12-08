@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Exercise the pinned historical CLI without network access during tests.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: pip install pyyaml
+      - name: Compile scripts
+        run: python3 -m py_compile scripts/*.py
+      - name: Unit tests
+        run: |
+          python3 tests/test_sbc.py
+          python3 tests/test_okf_v03.py
+          mkdir -p "$RUNNER_TEMP/legacy-core"
+          git archive b7fe2d66384ce43ce60f7e0fe50c5f1d504656b9 scripts | tar -x -C "$RUNNER_TEMP/legacy-core"
+          python3 tests/test_legacy_migration.py --verify-writer "$RUNNER_TEMP/legacy-core/scripts/sbc_common.py"
+          python3 tests/test_recall_contract.py
+          python3 tests/test_three_host_hooks.py
+          python3 tests/test_okf_migrate.py
+          python3 tests/test_trust_v03.py
+          python3 tests/test_okf_edges.py
+          python3 tests/test_okf_lifecycle.py
+          python3 tests/test_okf_rank.py
+          python3 tests/test_migrate_offer.py
+      - name: Validate sample-knowledge
+        run: python3 scripts/sbc_common.py validate --bundle sample-knowledge

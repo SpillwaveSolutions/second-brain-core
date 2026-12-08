@@ -1,6 +1,18 @@
 {
-  "description": "Fail-closed validate after knowledge writes. No SessionStart reminders.",
+  "description": "Fail-closed validate after knowledge writes. SessionStart only offers the OKF v0.3 migration when the bundle needs it; silent otherwise.",
   "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/scripts/sbc-hook-migrate-offer.sh\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "apply_patch|Write|Edit|MultiEdit",

@@ -27,7 +27,37 @@ Point the plugin at a shared knowledge root (default `knowledge/`). All sibling 
 | `/sbc-retrieve` | Spawn a retrieval child for Q&A so pack stays off the parent |
 | `/sbc-validate` | Validate frontmatter, types, and links |
 | `/sbc-session` | Open or close an isolated write session (worktree + PR) |
+| `/sbc-migrate` | Migrate a legacy bundle to OKF v0.3, then run the background checker |
 | `/sbc-doctor` | Health check of the bundle this plugin owns |
+
+Core requires PyYAML in the Python environment that reads and validates
+frontmatter. Install it before enabling the plugin. Before updating an
+existing bundle, preview repairs with the candidate version. Review and apply
+any repairs in the bundle's owned session before enabling strict validation.
+
+```bash
+python3 scripts/sbc_common.py repair-frontmatter --bundle PATH --dry-run
+```
+
+The old Core CLI wrote strings verbatim. Preflight can automatically repair a
+flat Core record, catalog index, or bundle index when its complete sequence of
+single-line fields matches the old writer and every value is unambiguous. It
+compares the entire proposed YAML mapping to the original strings before
+writing. In authored YAML it can normalize a verified Unicode escape pair
+while preserving the complete typed mapping.
+
+Review every `unrepaired` entry, including files that already parse as YAML.
+For example, a newline inside an old author argument could emit the same
+bytes as a separate tags list. Unquoted hash suffixes, explicit YAML syntax
+in a possible legacy string, and embedded fences can also have multiple
+interpretations. Preflight leaves these files intact. The owner needs the
+original inputs or another authoritative source to confirm **all** fields,
+list boundaries and types before re-emitting the frontmatter with the
+current serializer. Preserve the Markdown body and rerun the dry-run.
+
+A write persists the concept and its audit event before the post-write hook
+validates the bundle. A later validation or pack failure on a legacy file
+leaves those writes on disk. Check the write receipt before retrying.
 
 ## Nouns this plugin may write
 

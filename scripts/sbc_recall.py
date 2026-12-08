@@ -2,11 +2,13 @@
 """Find a directly stated count in a Core bundle and report its exact source."""
 import argparse
 import json
+import sys
 import re
 from pathlib import Path
 
-from sbc_common import (TINY_HOPS, TINY_MAX_NODES, estimate_tokens, iter_concepts, pack_paths,
-                        render_pack_summary, render_with_count, resolve_pack_budget)
+from sbc_common import (FrontmatterError, TINY_HOPS, TINY_MAX_NODES, estimate_tokens, frontmatter_hint, iter_concepts, pack_paths,
+                        render_pack_summary, render_with_count, resolve_pack_budget, trust_tier)
+from okf_lifecycle import is_current
 
 
 def recall(bundle, subject, unit):
@@ -14,7 +16,7 @@ def recall(bundle, subject, unit):
     concepts = {c["path"]: c for c in iter_concepts(bundle)}
     matches = {}
     for path, concept in sorted(concepts.items()):
-        if concept["meta"].get("status") in {"superseded", "rejected"}:
+        if not is_current(concept["meta"]):  # deprecated or unknown words (OKF 5.4, #366); lists never crash
             continue
         file = concept["file"]
         if not file.resolve().is_relative_to(bundle):
@@ -35,7 +37,8 @@ def recall(bundle, subject, unit):
     if estimate_tokens(summary) > budget:
         return card
     return dict(answer=answer, source=f"{seed.lstrip('/')}:{number}", fit="high", next="stay",
-                pack=dict(hops=TINY_HOPS, nodes=len(included), tokens=tokens, budget=budget))
+                pack=dict(hops=TINY_HOPS, nodes=len(included), tokens=tokens, budget=budget),
+                trust=trust_tier(concepts[seed]["meta"]))
 
 
 # A count must modify the requested unit. Other numbers on the line are unrelated.
@@ -68,9 +71,18 @@ def main():
     args = parser.parse_args()
     if not args.root.is_dir() or not args.subject.strip() or not args.unit.strip():
         parser.error("a local bundle, subject and count unit are required")
-    card = recall(args.root.resolve(), args.subject.strip(), args.unit.strip())
+    try:
+        card = recall(args.root.resolve(), args.subject.strip(), args.unit.strip())
+    except OSError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}))
+        return 2
+    except FrontmatterError as exc:
+        print(json.dumps({"error": "invalid frontmatter", "detail": str(exc),
+                          "hint": frontmatter_hint()}))
+        return 2
     print(json.dumps(card) if args.json else render(card))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

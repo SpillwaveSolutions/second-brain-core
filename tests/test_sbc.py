@@ -58,25 +58,87 @@ def git(cwd, *args):
     )
 
 
-def test_colon_author_parses_when_yaml_installed():
-    """Sample-style authors contain a colon. PyYAML rejects that unless we fall back."""
+def test_colon_author_requires_review_in_mixed_authored_yaml():
+    """An unquoted colon value is invalid YAML (OKF v0.3 E002, planning-board#363).
+
+    Validation and packing report the invalid field. Repair holds the complete
+    mixed-format document until the owner resolves its intended values.
+    """
     with tempfile.TemporaryDirectory() as td:
         bundle = Path(td) / "knowledge"
         run("init-bundle", "--bundle", str(bundle), "--title", "Colon", "--catalogs", "concepts")
         dest = bundle / "concepts" / "colon-author.md"
-        dest.write_text(
+        original = (
             "---\n"
             "type: Concept\n"
             "title: Colon Author\n"
-            "author: Grok Bot: Second Brain Core\n"
-            "---\n\n# Colon Author\n",
-            encoding="utf-8",
+            "note: |\n  author: Keep: literal --- text\n"
+            "author:   Grok Bot: Second Brain Core  # legacy actor string  \n"
+            "---\n\n# Colon Author\n"
         )
+        original = original.replace("\n", "\r\n")
+        dest.write_bytes(original.encode("utf-8"))
+        r = run("validate", "--bundle", str(bundle))
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert "colon-author.md: invalid YAML at line 6" in r.stdout, r.stdout
+        r = run("pack", "--bundle", str(bundle), "--root", "Colon Author", "--summary")
+        assert r.returncode == 2, r.stdout + r.stderr
+        assert "repair-frontmatter" in r.stdout, r.stdout
+        r = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "sbc_recall.py"), "--root", str(bundle),
+             "--subject", "colon", "--unit", "authors"],
+            capture_output=True, text=True,
+        )
+        assert r.returncode == 2, r.stdout + r.stderr
+        assert "repair-frontmatter" in r.stdout and "Traceback" not in r.stderr, r.stdout + r.stderr
+
+        # An invalid plain author has no way to distinguish a literal hash
+        # from the maintainer's annotation. Leave the entire file for review.
+        r = run("repair-frontmatter", "--bundle", str(bundle))
+        assert r.returncode == 1 and "strict source mapping unavailable" in r.stdout, r.stdout
+        assert dest.read_bytes() == original.encode("utf-8")
+        # Moving the comment alone does not prove the remaining block's
+        # interpretation. Preserve every byte until the owner resolves it.
+        original = original.replace("  # legacy actor string", "\r\n# legacy actor string")
+        dest.write_bytes(original.encode("utf-8"))
+        for flags in (["--dry-run"], []):
+            r = run("repair-frontmatter", "--bundle", str(bundle), *flags)
+            assert r.returncode == 1, r.stdout + r.stderr
+            assert dest.read_bytes() == original.encode("utf-8")
+        resolved = original.replace("Grok Bot: Second Brain Core", '"Grok Bot: Second Brain Core"')
+        dest.write_bytes(resolved.encode("utf-8"))
+        r = run("repair-frontmatter", "--bundle", str(bundle))
+        assert r.returncode == 0 and not json.loads(r.stdout)["repaired"]
+        assert dest.read_bytes() == resolved.encode("utf-8")
+
         r = run("validate", "--bundle", str(bundle))
         assert r.returncode == 0, r.stdout + r.stderr
         r = run("pack", "--bundle", str(bundle), "--root", "Colon Author", "--summary")
         assert r.returncode == 0, r.stdout + r.stderr
         assert "## Pack summary" in r.stdout
+
+
+def test_write_quotes_colon_author_and_tricky_title():
+    """The writer itself never produces E002 again."""
+    import yaml
+
+    with tempfile.TemporaryDirectory() as td:
+        bundle = Path(td) / "knowledge"
+        run("init-bundle", "--bundle", str(bundle), "--title", "Quotes", "--catalogs", "concepts")
+        title = "- Draft: plan #2 for Q1 🚀\x7f"
+        r = run(
+            "write", "--bundle", str(bundle), "--type", "Concept", "--title", title,
+            "--slug", "tricky", "--tags", "🪐\x7f,ok", "--author", "grok-bot/second-brain-core",
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+        text = (bundle / "concepts" / "tricky.md").read_text(encoding="utf-8")
+        meta = yaml.safe_load(text.split("---", 2)[1])
+        assert meta["title"] == title, meta
+        assert meta["tags"] == ["🪐\x7f", "ok"], meta
+        for ev in (bundle / "write-events").glob("1*.md"):
+            yaml.safe_load(ev.read_text(encoding="utf-8").split("---", 2)[1])
+        r = run("validate", "--bundle", str(bundle))
+        assert r.returncode == 0, r.stdout + r.stderr
 
 
 def test_sample_validates():
@@ -141,7 +203,7 @@ def test_isolation_two_sessions_do_not_clobber():
         git(repo, "config", "user.email", "test@example.com")
         git(repo, "config", "user.name", "tester")
         knowledge = repo / "knowledge"
-        r = run("init-bundle", "--bundle", str(knowledge), "--title", "Shared", "--catalogs", "concepts")
+        r = run("init-bundle", "--bundle", str(knowledge), "--title", "Shared", "--catalogs", "concepts,write-events")
         assert r.returncode == 0, r.stdout + r.stderr
         git(repo, "add", ".")
         git(repo, "commit", "-m", "seed")
@@ -530,7 +592,10 @@ def test_pack_summary_exceeds_token_budget_fails_closed():
 
 def test_hooks_json_is_fail_closed_post_tool_use():
     data = json.loads(HOOKS_JSON.read_text(encoding="utf-8"))
-    assert "SessionStart" not in data.get("hooks", {}), data
+    # No SessionStart reminders, with one exception: the migration offer
+    # (#363), which is silent unless the bundle needs the OKF v0.3 migration.
+    start = [h.get("command", "") for e in data.get("hooks", {}).get("SessionStart", []) for h in e.get("hooks", [])]
+    assert all("sbc-hook-migrate-offer.sh" in c for c in start), start
     post = data["hooks"]["PostToolUse"]
     matchers = " ".join(entry.get("matcher", "") for entry in post)
     assert "apply_patch" in matchers
@@ -742,7 +807,8 @@ def test_dailydigest_is_cos_only():
 
 
 if __name__ == "__main__":
-    test_colon_author_parses_when_yaml_installed()
+    test_colon_author_requires_review_in_mixed_authored_yaml()
+    test_write_quotes_colon_author_and_tricky_title()
     test_sample_validates()
     test_four_pack_seeded_summary_and_lead_sources_are_read_only()
     test_write_requires_author()
