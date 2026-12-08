@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Migration hardening from Codex's re-review (planning-board #363,
+  issuecomment-7497982663). A plain value whose spelling the rewrite would
+  change (`007`, `0x1F`, `yes`) is held instead of retyped. Index and log
+  pages keep their whole original frontmatter in the legacy comment, so
+  distinct inputs never collapse. `--writer brain` no longer picks list
+  boundaries: a layout record with tags or links is held. A verified event
+  is never written without a valid date, and `--now` must be a valid time.
+  `apply` re-reads each file before replacing it and stops on an edit made
+  after planning; the journal is private (0700/0600), its manifest is
+  published by atomic rename, and `recover` restores only files the run
+  started, only from backups whose checksum matches, and clears a partial
+  journal. A no-change `apply` still reports recall readiness, and exits 1
+  when recall cannot read the bundle.
 - One-pass bundle migration to OKF v0.3 (planning-board #363, #364, #365):
   `scripts/okf_migrate.py detect|plan|apply`. It repairs frontmatter,
   strips subdirectory index frontmatter, dates `log.md`, and moves

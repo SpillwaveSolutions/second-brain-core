@@ -324,7 +324,14 @@ def step_trust(meta: dict, legacy: dict, ctx: dict) -> list[str]:
             at = gen.get("at") if isinstance(gen, dict) and gen.get("at") else None
             if at is not None and not _valid_moment(at):
                 raise Held("verified: true but generated.at is not a valid date")
-            at = at or (_stamp(meta["timestamp"]) if meta.get("timestamp") else ctx["now"])
+            if at is None and meta.get("timestamp") not in (None, ""):
+                if not _valid_moment(meta["timestamp"]):
+                    raise Held("verified: true but the timestamp is not a valid date, so the event cannot be dated")
+                at = _stamp(meta["timestamp"])
+            at = at or ctx["now"]
+            if not _valid_moment(at):
+                # Codex 2026-12-07: never write an event a reader cannot date.
+                raise Held("verified: true but no valid date exists for the event")
             meta["verified"] = [{"by": MIGRATION_ACTOR, "at": at}]
             notes.append("verified: true carried forward as a current machine event")
         else:
@@ -361,7 +368,7 @@ def step_index(meta: dict, body: str) -> tuple[str, list[str]]:
             raise Held("index has no heading and no title")
         body = f"# {title}\n\n{body}"
         added.append(f"# {title}")
-    if description and str(description) not in body:
+    if description and str(description) not in {ln.strip() for ln in body.splitlines()}:
         head, _, rest = body.partition("\n")
         body = f"{head}\n\n{description}\n{rest}"
         added.append(str(description))
@@ -369,16 +376,20 @@ def step_index(meta: dict, body: str) -> tuple[str, list[str]]:
 
 
 def _leftover(meta: dict, body: str) -> dict:
-    """Keys the body does not already say verbatim, kept rather than dropped."""
-    out = {}
-    lines = {ln.strip() for ln in body.splitlines()}
-    for key, value in meta.items():
-        if key == "title" and isinstance(value, str) and f"# {value}" in lines:
-            continue
-        if key == "description" and isinstance(value, str) and value and value in body:
-            continue
-        out[key] = value
-    return out
+    """The whole original frontmatter, kept in the comment.
+
+    Dropping a key because the body "already says it" made distinct inputs
+    collide: a description that overlapped body text, or a title that
+    matched an existing heading, left the same output as a file that never
+    had the key. Keeping every key makes the rewrite reversible.
+    """
+    return dict(meta)
+
+
+def _no_old_comment(body: str) -> None:
+    """A body that already holds a legacy comment could collide with ours."""
+    if re.search(rf"^<!-- {LEGACY_KEY}:", body, re.M):
+        raise Held(f"body already holds an {LEGACY_KEY} comment")
 
 
 def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
@@ -551,6 +562,40 @@ _BRAIN_BOOL_KEYS = {"verified", "generated"}
 _BRAIN_LIST_KEYS = {"tags", "links"}
 
 
+def lost_spellings(block: str) -> list[str]:
+    """Plain values whose source spelling the rewrite would not keep.
+
+    YAML reads a plain ``007`` as the integer 7, ``yes`` as true and ``0x1F``
+    as 31. The writer would then spell them ``7``, ``true`` and ``31``. The
+    old writer may have been given the string "007", and nothing in the bytes
+    says which, so such a record is held rather than rewritten. Values whose
+    spelling survives (``42``, ``true``, ``3.5``) read the same before and
+    after. Returns dotted key paths.
+    """
+    try:
+        root = yaml.compose(block, Loader=StrictLoader)
+    except yaml.YAMLError:
+        return []
+    out: list[str] = []
+
+    def walk(node, path):
+        if isinstance(node, yaml.MappingNode):
+            for k, v in node.value:
+                walk(v, f"{path}.{k.value}" if path else str(k.value))
+        elif isinstance(node, yaml.SequenceNode):
+            for n, v in enumerate(node.value):
+                walk(v, f"{path}[{n}]")
+        elif isinstance(node, yaml.ScalarNode) and node.style is None:
+            if node.tag in ("tag:yaml.org,2002:str", "tag:yaml.org,2002:null"):
+                return
+            value = strict_read(f"v: {node.value}")["v"]
+            if dump_frontmatter({"v": value}) != f"---\nv: {node.value}\n---\n":
+                out.append(path)
+
+    walk(root, "")
+    return out
+
+
 def brain_strings(block: str, meta: dict, method: str) -> list[str]:
     """Undo YAML's implicit typing for records brain.py wrote (``--writer brain``).
 
@@ -635,7 +680,13 @@ def core_gate(text: str, block: str, body: str, accept_layout: bool = False) -> 
         return new, fixed, "core"
     except sbc.FrontmatterError as exc:
         reason = str(exc).split(". Verify")[0]
+        # Codex 2026-12-07: two distinct original lists can leave identical
+        # writer bytes (an item holding "\n  - b" looks like a second item),
+        # so writer identity alone cannot prove list boundaries. A layout
+        # record with any list is held; only a flat record is accepted.
         meta = layout_record(block) if accept_layout and "closing fence" not in reason else None
+        if meta is not None and any(isinstance(v, list) for v in meta.values()):
+            meta = None
         # A second fence line in the body could mean a value held "---".
         if meta is not None and not re.search(r"^---[ \t]*\r?$", body, re.M):
             fixed = [k for k, v in meta.items() if isinstance(v, str) and not _reads_as(v)]
@@ -708,6 +759,12 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
         if fixed:
             record.setdefault("repaired", []).extend(fixed)
             record["notes"].append("--writer brain: plain values YAML typed as non-strings restored as strings")
+    lost = lost_spellings(block) if method == "yaml" and ctx.get("writer") != "brain" else []
+
+    def keep_spelling():
+        if lost:
+            raise Held(f"plain value spelling would be lost: {', '.join(lost[:3])}")
+
     strict_ok = method == "yaml"
     if strict_ok and isinstance(old.get("type"), str) and old["type"] in sbc.OWNED_TYPES:
         try:
@@ -716,6 +773,8 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
             raise Held(str(exc)) from exc
 
     if is_index and "index" in steps:
+        keep_spelling()
+        _no_old_comment(body)
         new_body, added, leftover = step_index(old, body)
         new_body = _with_comment(new_body, leftover, added)
         _check_body(body, new_body, added, [])
@@ -723,6 +782,8 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
         record["dropped_keys"] = sorted(set(old) - set(leftover))
         return new_body, record
     if is_log and "log" in steps:
+        keep_spelling()
+        _no_old_comment(body)
         new_body, added, dropped, leftover = step_log(old, body)
         new_body = _with_comment(new_body, leftover, added)
         _check_body(body, new_body, added, dropped)
@@ -764,6 +825,7 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
     if legacy:
         meta[LEGACY_KEY] = legacy
 
+    keep_spelling()
     new_fm = dump_frontmatter(meta)
     readback = strict_read(new_fm[4:-4])
     if readback != meta:
@@ -848,47 +910,111 @@ def _write_atomic(path: Path, data: bytes, mode: int) -> None:
         raise
 
 
+def _fsync_dir(path: Path) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    """Write a journal file readable by its owner only, and flush it."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 def _journal_open(bundle: Path, plans: list) -> Path:
-    """Save every original before the first replacement (deterministic recovery)."""
+    """Save every original before the first replacement (deterministic recovery).
+
+    The journal is private (0700, files 0600). The manifest is published
+    last, by an atomic rename, so a run killed while the journal is being
+    built leaves no manifest and no replaced file; ``recover`` then only
+    removes the partial journal.
+    """
     journal = bundle / JOURNAL
     if journal.exists():
         raise Held(f"{JOURNAL} exists from an interrupted run: run `okf_migrate.py recover` first")
-    (journal / "files").mkdir(parents=True)
+    journal.mkdir(mode=0o700)
+    os.chmod(journal, 0o700)
+    (journal / "files").mkdir(mode=0o700)
+    os.chmod(journal / "files", 0o700)
     entries = []
     for n, (path, rel, old, new, mode) in enumerate(plans):
-        (journal / "files" / f"{n}.orig").write_bytes(old)
+        _write_private(journal / "files" / f"{n}.orig", old)
         entries.append({"n": n, "path": rel, "mode": mode, "old": _sha(old), "new": _sha(new)})
-    manifest = journal / "manifest.json"
-    manifest.write_text(json.dumps({"files": entries}, indent=1), encoding="utf-8")
-    with open(manifest, "rb") as fh:
-        os.fsync(fh.fileno())
+    _fsync_dir(journal / "files")
+    staged = journal / "manifest.json.tmp"
+    _write_private(staged, json.dumps({"files": entries}, indent=1).encode("utf-8"))
+    os.replace(staged, journal / "manifest.json")
+    _fsync_dir(journal)
     return journal
 
 
+def _mark_started(journal: Path, n: int) -> None:
+    """Record that file n is about to be replaced (before the replace)."""
+    with open(journal / "progress", "a", encoding="utf-8") as fh:
+        fh.write(f"{n}\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
 def recover(bundle: Path) -> dict:
-    """Restore every file a journaled run touched. Safe to run twice."""
+    """Restore every file a journaled run replaced. Safe to run twice.
+
+    Only files the run had started to replace are considered. A backup is
+    restored only if its checksum matches the manifest, and only over bytes
+    the migration wrote; anything else is refused and the journal is kept.
+    """
     journal = bundle / JOURNAL
     if not journal.exists():
         return {"journal": False, "restored": [], "refused": []}
-    data = json.loads((journal / "manifest.json").read_text(encoding="utf-8"))
+    for tmp in bundle.rglob(".okf-migrate-*.tmp"):
+        tmp.unlink()
+    manifest = journal / "manifest.json"
+    if not manifest.exists():
+        # Killed before the manifest was published: nothing was replaced.
+        shutil.rmtree(journal)
+        return {"journal": True, "partial": True, "restored": [], "refused": []}
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    progress = journal / "progress"
+    started = set()
+    if progress.exists():
+        started = {int(x) for x in progress.read_text(encoding="utf-8").split() if x.isdigit()}
     restored, refused = [], []
     for entry in data["files"]:
+        if entry["n"] not in started:
+            continue
         path = bundle / entry["path"].lstrip("/")
-        old = (journal / "files" / f"{entry['n']}.orig").read_bytes()
         current = path.read_bytes() if path.exists() else None
         if current is not None and _sha(current) == entry["old"]:
             continue
-        if current is not None and _sha(current) != entry["new"]:
-            # Someone edited the file after the migration wrote it. Never clobber that.
+        if current is None or _sha(current) != entry["new"]:
+            # Edited after the migration wrote it, or removed. Never clobber that.
             refused.append({"path": entry["path"], "reason": "changed since the migration wrote it"})
+            continue
+        backup = journal / "files" / f"{entry['n']}.orig"
+        old = backup.read_bytes() if backup.exists() else None
+        if old is None or _sha(old) != entry["old"]:
+            refused.append({"path": entry["path"], "reason": "journal backup is missing or damaged"})
             continue
         _write_atomic(path, old, entry["mode"])
         restored.append(entry["path"])
-    for tmp in bundle.rglob(".okf-migrate-*.tmp"):
-        tmp.unlink()
     if not refused:
         shutil.rmtree(journal)
     return {"journal": True, "restored": restored, "refused": refused}
+
+
+class ConcurrentEdit(Exception):
+    """A file changed between planning and writing."""
 
 
 def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fault=None,
@@ -937,8 +1063,15 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         "changes": changed,
         "holds": held,
     }
-    if not apply or not plans:
-        report["applied"] = apply
+    if not apply:
+        return report
+    if not plans:
+        # Nothing to write. Still report whether recall can read the bundle
+        # (Codex 2026-12-07: a no-change apply skipped this check).
+        held_paths = {h["path"] for h in held}
+        report["retrieval_check"] = compare_views(retrieval_view(bundle, legacy=True),
+                                                  retrieval_view(bundle, legacy=False), held_paths, {})
+        report["applied"] = True
         return report
 
     held_paths = {h["path"] for h in held}
@@ -950,10 +1083,16 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         report["error"] = str(exc)
         return report
     try:
-        for path, _rel, _old, new, mode in plans:
+        for n, (path, rel, old, new, mode) in enumerate(plans):
+            if fault:
+                fault(path, "before")
+            current = path.read_bytes() if path.exists() else None
+            if current != old:
+                raise ConcurrentEdit(f"{rel} changed after the plan was made")
+            _mark_started(journal, n)
             _write_atomic(path, new, mode)
             if fault:
-                fault(path)
+                fault(path, "after")
         after = retrieval_view(bundle, legacy=False)
         check = compare_views(before, after, held_paths, repaired)
     except Exception as exc:  # roll back on any failure, then report it
@@ -1085,6 +1224,9 @@ def main(argv=None) -> int:
     if (bundle / JOURNAL).exists():
         print(json.dumps({"error": f"{JOURNAL} exists from an interrupted run: run recover first"}))
         return 4
+    if args.now and not _valid_moment(args.now):
+        print(json.dumps({"error": f"--now is not a valid ISO-8601 time: {args.now}"}))
+        return 2
     actor_map = load_actor_map(args.actor_map)
     report = run(bundle, apply=args.cmd == "apply", steps=steps, actor_map=actor_map, now=args.now,
                  writer=args.writer)
@@ -1100,7 +1242,10 @@ def main(argv=None) -> int:
     print(json.dumps(report, indent=2, default=str))
     if report.get("error") or report.get("rollback"):
         return 3
-    return 0 if not report["held"] else 1
+    check = report.get("retrieval_check") or {}
+    if report["held"] or check.get("recall_ready") is False:
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
