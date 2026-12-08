@@ -30,7 +30,9 @@ python3 scripts/okf_migrate.py recover --bundle knowledge  # only after an inter
    `recover` sees as committed) or a tombstone (which `apply` and `recover`
    delete), never a journal with some backups gone. Neither command deletes a journal or
    tombstone that holds anything this tool does not write; it stops instead.
-   If the `committed` marker cannot be written, the run rolls back.
+   If the `committed` marker cannot be written, the run rolls back. Once
+   it is written, the run counts as applied; a later cleanup failure only
+   adds a warning to run `recover`, which finishes the cleanup.
 
 If the process is killed mid-run, the journal stays. `apply` refuses to run
 over it (exit 4). `recover` looks only at files the run had started to
@@ -50,7 +52,7 @@ exits 1 when files are held or recall cannot read the whole bundle.
 |------|--------|--------------|
 | `yaml` | #363 | Frontmatter that YAML rejects or misreads is written again with the YAML-safe writer (`okf_v03.py`). |
 | `index` | #364 | `index.md` below the bundle root loses its frontmatter. A missing `# heading` comes from `title`. The root index is left for #368. |
-| `log` | #364 | `log.md` loses its frontmatter and gets `## YYYY-MM-DD` headings, newest first. Text before the first entry stays under the title. A log with a code fence, an HTML block or comment, an undated bullet after a dated entry, or entries before its first dated heading, is held. When the sort moves entries, their original positions are listed (`_order`). Headings the step made up are listed in the legacy comment, also on logs with no frontmatter. |
+| `log` | #364 | `log.md` loses its frontmatter and gets `## YYYY-MM-DD` headings, newest first. Text before the first entry stays under the title. A log with a code fence, any HTML block, comment, CDATA or tag line, unindented undated text after a dated entry, line breaks other than `\n`, or entries before its first dated heading, is held. When the sort moves entries, their original positions are listed (`_order`). Headings the step made up are listed in the legacy comment, also on logs with no frontmatter. |
 | `trust` | #365 | `timestamp` and `author` become `generated: {by, at}`. `verified: true` becomes a current event by `okf-migrate/0.3`, so readers report it as machine-confirmed. `verified: false` and boolean `generated` leave no event. |
 | `lifecycle` | #366 | `status` becomes `draft`, `stable` or `deprecated` (OKF v0.3 section 5.4). The old word stays verbatim under `x-rkc-review` for `/research/` nodes and `x-sbc-record` elsewhere. A workflow word with no mapping (`open`, `done`, `published`) becomes `stable`, because the old readers treated it as current; it is kept the same way and counted in `unmapped_status`, so a checker can offer a ticket. A deprecated node named by exactly one inbound `supersedes` edge gets `superseded_by`. `truth_state: superseded` moves under `x-sbc-legacy` once `superseded_by` says the same. |
 | `edges` | #369 | Each `links` entry gets both `target` and `to` (same value) for one release. Every in-bundle edge that the body does not link yet gets a plain body link under `## Related`, so OKF-only readers see it. Lines are only added. An entry whose `target` and `to` disagree is held. |
