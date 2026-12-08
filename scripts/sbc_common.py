@@ -631,7 +631,8 @@ def _after_events(at: str, events: list) -> str:
             latest = when
     if moment is None or latest is None or latest < moment:
         return at
-    return (latest + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Convert to UTC before writing Z (round 13 M4).
+    return (latest + timedelta(seconds=1)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 TIERS = ("human-reviewed", "machine-confirmed", "unverified")

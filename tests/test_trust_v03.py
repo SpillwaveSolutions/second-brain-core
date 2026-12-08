@@ -125,6 +125,12 @@ class Writers(unittest.TestCase):
             self.assertIn("not a mapping", r.stdout)
             self.assertEqual(dest.read_text(), before)
 
+    def test_round13_review_time_with_offset_is_converted(self):
+        """Tech Council round 13 M4."""
+        import sbc_common
+        at = sbc_common._after_events("2026-12-09T00:00:00Z", [{"by": "x", "at": "2026-12-08T16:00:00-08:00"}])
+        self.assertEqual(at, "2026-12-09T00:00:01Z")
+
     def test_round12_validate_accepts_title_zero(self):
         """Tech Council round 12 F8."""
         (self.bundle / "concepts" / "z.md").write_text("---\ntype: Concept\ntitle: 0\n---\n\n# 0\n")
