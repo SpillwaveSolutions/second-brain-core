@@ -10,6 +10,18 @@
   `rank` and the signals used. Shared module `scripts/okf_rank.py`. It is
   promoted to the default only after the retrieval lab measures a gain on
   the #315 KPIs.
+- Tech Council round 3 on d7f4375 (#363). Held, never guessed: comments
+  on block-scalar headers in lists and tagged values (read from YAML
+  tokens), `~`, `Null` and `NULL` spellings, flow collections and list
+  booleans the line reader kept as text, quoted values YAML reads another
+  way, a frontmatter fence glued to a value, a repeated log heading, a log
+  entry under another date's heading, a `generated` flag that cannot become
+  a dated event, and an old CLI record when the yaml step is not selected.
+  Unchanged files must pass the canonical reader. Directory syncs raise on
+  error. `apply` writes a `committed` marker before it deletes backups, so
+  `recover` finishes an interrupted cleanup. `recover` deletes a temp file
+  only when its bytes match the run's new file, and a write steps aside
+  from a temp name it does not own.
 - Tech Council round 2 on c7c69dd (#363). `--writer brain` is removed:
   brain.py left newlines and plain spellings unquoted, so no path could
   prove what it was given; the default mode holds those records instead.
