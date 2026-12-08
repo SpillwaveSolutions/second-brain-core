@@ -49,6 +49,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as _dt
 import hashlib
 import json
@@ -200,14 +201,24 @@ def line_read(block: str) -> dict:
 
 
 def _duplicate_keys(block: str) -> None:
-    """YAML keeps the last of two equal keys. That silently drops a value."""
-    root = yaml.compose(block, Loader=yaml.SafeLoader)
+    """YAML keeps the last of two equal keys. That silently drops a value.
+
+    Keys must also be plain strings: YAML 1.1 reads ``yes`` and ``true`` as
+    the same boolean key (Tech Council B4). Anchors and aliases are held, so
+    a self-referencing value cannot loop the planner (H3).
+    """
+    for event in yaml.parse(block, Loader=yaml.SafeLoader):
+        if isinstance(event, yaml.AliasEvent) or getattr(event, "anchor", None):
+            raise Held("YAML anchors and aliases are not migrated")
+    root = yaml.compose(block, Loader=StrictLoader)
     pending = [root]
     while pending:
         node = pending.pop()
         if isinstance(node, yaml.MappingNode):
             seen = set()
             for key, value in node.value:
+                if not isinstance(key, yaml.ScalarNode) or key.tag != "tag:yaml.org,2002:str":
+                    raise Held(f"key at line {key.start_mark.line + 1} is not a plain string")
                 if isinstance(key, yaml.ScalarNode):
                     if key.value in seen:
                         raise Held(f"duplicate key {key.value} at line {key.start_mark.line + 1}")
@@ -266,11 +277,20 @@ def _stamp(value) -> str:
     return str(value)
 
 
+_MOMENT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$")
+
+
 def _valid_moment(value) -> bool:
-    """An ISO 8601 date or UTC date-time that readers can order."""
+    """An ISO 8601 extended date or date-time that readers can order.
+
+    The basic form (``20260101``) parses in Python but not in most readers,
+    so it is not accepted (Tech Council M2).
+    """
     if isinstance(value, (_dt.date, _dt.datetime)):
         return True
     text = str(value or "").strip()
+    if not _MOMENT_RE.match(text):
+        return False
     try:
         if DATE_RE.match(text):
             _dt.date.fromisoformat(text)
@@ -298,7 +318,9 @@ def step_trust(meta: dict, legacy: dict, ctx: dict) -> list[str]:
     if verified is True and stamp not in (None, "") and not stamp_ok and not isinstance(generated, dict):
         raise Held("verified: true but the timestamp is not a valid date, so the event cannot be dated")
     if not isinstance(generated, dict) and author not in (None, "") and stamp not in (None, ""):
-        if not stamp_ok:
+        if not isinstance(author, str):
+            notes.append("author is not text: author and timestamp left in place")
+        elif not stamp_ok:
             notes.append("timestamp is not a valid date: author and timestamp left in place")
         else:
             by = ctx["actor_map"].get(author, author) if isinstance(author, str) else author
@@ -464,11 +486,15 @@ def step_log(meta: dict, body: str) -> tuple[str, list[str], list[str]]:
         heading = re.match(r"^## +(\d{4}-\d{2}-\d{2})\s*$", line)
         if heading:
             section_date = heading.group(1)
+            if not _valid_moment(section_date):
+                raise Held(f"log heading is not a real date: {section_date}")
             dropped.append(line)
             continue
         if line.startswith("## "):
             raise Held(f"log has a non-date section heading: {line.strip()[:40]}")
         entry = _LOG_ENTRY.match(line)
+        if entry and not _valid_moment(entry.group(1)):
+            raise Held(f"log entry date is not a real date: {entry.group(1)}")
         if entry:
             entries.append((entry.group(1), entry.group(1) + entry.group(2), [line]))
         elif section_date and (not entries or entries[-1][0] != section_date) and line.strip():
@@ -531,89 +557,11 @@ def _is_cli_record(block: str, text: str = "") -> bool:
     return sbc._RAW_CLOCK.search(text or block) is not None
 
 
-_FLAT_VALUE = re.compile(r"[\w./+\-][\w ./:,+#\-]*")
-_LAYOUT_KEYS = ("type", "title", "status", "timestamp", "author")
-_LINK_TARGET = re.compile(r"/[\w./\-]+\.md")
-_LINK_REL = re.compile(r"[a-z][a-z_]*")
-
-
-def _plain(value: str) -> bool:
-    """One reading only: Core's flat-value rule, no `` #`` comment, no edge space."""
-    return bool(_FLAT_VALUE.fullmatch(value)) and not sbc._INLINE_HASH.search(value) and not value.endswith(" ")
-
-
-def layout_record(block: str) -> dict | None:
-    """Recognise the record layout that has no second reading.
-
-    Core's repair holds any record with lists, because a value with a
-    newline could pose as a ``tags:`` key. A record counts as this layout
-    only when every line is accounted for: the five flat keys in writer
-    order, each a single plain string; then optionally ``tags`` with one
-    plain item per line; then optionally ``links`` with ``target`` (an
-    absolute bundle path) and ``rel`` (a snake_case word) per item. A fake
-    key hidden in a value would need a line that breaks one of these rules.
-    """
-    lines = block.split("\n")
-    if lines and lines[-1] == "":
-        lines.pop()
-    if any(ln.endswith("\r") for ln in lines):
-        return None
-    meta: dict = {}
-    i = 0
-    for key in _LAYOUT_KEYS:
-        if i >= len(lines) or not lines[i].startswith(key + ": "):
-            return None
-        value = lines[i][len(key) + 2:]
-        if not _plain(value) or value.startswith("- "):
-            return None
-        meta[key] = value
-        i += 1
-    if i < len(lines) and lines[i] == "tags:":
-        i += 1
-        tags = []
-        while i < len(lines) and lines[i].startswith("  - "):
-            item = lines[i][4:]
-            if not _plain(item) or ": " in item:
-                return None
-            tags.append(item)
-            i += 1
-        if not tags:
-            return None
-        meta["tags"] = tags
-    if i < len(lines) and lines[i] == "links:":
-        i += 1
-        links = []
-        while i < len(lines) and lines[i].startswith("  - target: "):
-            target = lines[i][12:]
-            if not _LINK_TARGET.fullmatch(target):
-                return None
-            link = {"target": target}
-            i += 1
-            if i < len(lines) and lines[i].startswith("    rel: "):
-                rel = lines[i][9:]
-                if not _LINK_REL.fullmatch(rel):
-                    return None
-                link["rel"] = rel
-                i += 1
-            links.append(link)
-        if not links:
-            return None
-        meta["links"] = links
-    return meta if i == len(lines) and len(meta) > len(_LAYOUT_KEYS) else None
-
-
-def _reads_as(value: str) -> bool:
-    try:
-        return strict_read(f"v: {value}") == {"v": value}
-    except yaml.YAMLError:
-        return False
-
-
 _BRAIN_BOOL_KEYS = {"verified", "generated"}
 _BRAIN_LIST_KEYS = {"tags", "links"}
 
 
-def lost_spellings(block: str) -> list[str]:
+def lost_spellings(block: str) -> list[tuple[str, str]]:
     """Plain values whose source spelling the rewrite would not keep.
 
     YAML reads a plain ``007`` as the integer 7, ``yes`` as true and ``0x1F``
@@ -621,7 +569,7 @@ def lost_spellings(block: str) -> list[str]:
     old writer may have been given the string "007", and nothing in the bytes
     says which, so such a record is held rather than rewritten. Values whose
     spelling survives (``42``, ``true``, ``3.5``) read the same before and
-    after. Returns dotted key paths.
+    after. Returns (dotted key path, source spelling) pairs.
     """
     try:
         root = yaml.compose(block, Loader=StrictLoader)
@@ -641,7 +589,7 @@ def lost_spellings(block: str) -> list[str]:
                 return
             value = strict_read(f"v: {node.value}")["v"]
             if dump_frontmatter({"v": value}) != f"---\nv: {node.value}\n---\n":
-                out.append(path)
+                out.append((path, node.value))
 
     walk(root, "")
     return out
@@ -710,19 +658,15 @@ def brain_strings(block: str, meta: dict, method: str) -> list[str]:
     return sorted(set(fixed))
 
 
-def core_gate(text: str, block: str, body: str, accept_layout: bool = False) -> tuple[str, list[str], str]:
+def core_gate(text: str, block: str, body: str) -> tuple[str, list[str], str]:
     """Let Core's verified repair decide what an old CLI record meant.
 
     The old CLI wrote every value with ``f"{key}: {value}"``, so ``007`` or
     ``null`` was a string and a value with a newline could pose as another
     key. Core's repair (#363) recovers only spellings with one reading and
-    raises on the rest, and the record is held byte for byte.
-
-    ``accept_layout`` comes from ``--writer brain``, an operator's assertion,
-    not a proof. Bytes alone cannot tell a ``tags:`` key from an author value
-    that held ``"a\ntags:\n  - off"``. working-knowledge's brain.py wrote
-    tags and links as separate fields, so the flag accepts records that match
-    ``layout_record`` exactly, and the report lists each one.
+    raises on the rest, and the record is held byte for byte. No writer
+    flag overrides that: two distinct original lists can leave identical
+    bytes (Codex re-review, 2026-12-07).
     """
     if not _is_cli_record(block, text):
         return text, [], ""
@@ -731,21 +675,6 @@ def core_gate(text: str, block: str, body: str, accept_layout: bool = False) -> 
         return new, fixed, "core"
     except sbc.FrontmatterError as exc:
         reason = str(exc).split(". Verify")[0]
-        # Codex 2026-12-07: two distinct original lists can leave identical
-        # writer bytes (an item holding "\n  - b" looks like a second item),
-        # so writer identity alone cannot prove list boundaries. A layout
-        # record with any list is held; only a flat record is accepted.
-        meta = layout_record(block) if accept_layout and "closing fence" not in reason else None
-        if meta is not None and any(isinstance(v, list) for v in meta.values()):
-            meta = None
-        # A second fence line in the body could mean a value held "---".
-        if meta is not None and not re.search(r"^---[ \t]*\r?$", body, re.M):
-            fixed = [k for k, v in meta.items() if isinstance(v, str) and not _reads_as(v)]
-            if not all(_reads_as(t) for t in meta.get("tags", [])):
-                fixed.append("tags")
-            new_fm = dump_frontmatter(meta)
-            if strict_read(new_fm[4:-4]) == meta:
-                return (new_fm + "\n" + body.lstrip("\r\n") if body.strip() else new_fm), fixed, "layout"
         raise Held("legacy writer spelling is ambiguous: " + reason) from exc
 
 
@@ -770,6 +699,80 @@ def _with_comment(body: str, leftover: dict, added: list[str]) -> str:
     return body.rstrip("\n") + "\n\n" + line + "\n"
 
 
+def _at_path(meta, path: str):
+    """Value at a lost_spellings path such as ``tags[1]`` or ``a.b``."""
+    cur = meta
+    for part in re.findall(r"[^.\[\]]+|\[\d+\]", path):
+        if part.startswith("["):
+            n = int(part[1:-1])
+            if not isinstance(cur, list) or n >= len(cur):
+                return None
+            cur = cur[n]
+        else:
+            if not isinstance(cur, dict) or part not in cur:
+                return None
+            cur = cur[part]
+    return cur
+
+
+def _check_line_values(meta: dict) -> None:
+    """The line reader only knows strings, booleans and flat lists of them.
+
+    A flow value such as ``[true, {x: "y"}]`` stays one string to that
+    reader, which a strict reader would call a list (Tech Council B1).
+    """
+    def flat(v):
+        return isinstance(v, (str, bool))
+    for key, value in meta.items():
+        if isinstance(value, str) and value[:1] in "[{" and value[-1:] in "]}":
+            raise Held(f"{key} is a flow collection the old line reader kept as text")
+        if isinstance(value, list) and not all(
+                flat(v) or (isinstance(v, dict) and all(flat(x) for x in v.values())) for v in value):
+            raise Held(f"{key} holds a value the old line reader did not type")
+
+
+def _brain_list_boundaries(block: str) -> None:
+    """brain.py left newlines unquoted, so a plain item followed by another
+    item could have been one item holding ``"\n  - next"`` (Tech Council H6).
+    """
+    root = yaml.compose(block, Loader=StrictLoader)
+    if not isinstance(root, yaml.MappingNode):
+        return
+    for key, node in root.value:
+        if not isinstance(node, yaml.SequenceNode):
+            continue
+        scalars = []
+        for item in node.value:
+            if isinstance(item, yaml.MappingNode):
+                scalars += [v for _, v in item.value]
+            else:
+                scalars.append(item)
+        if any(isinstance(n, yaml.ScalarNode) and n.style is None for n in scalars[:-1]):
+            raise Held(f"--writer brain cannot prove where the {key.value} list items end")
+
+
+def _no_comments(block: str) -> None:
+    if comment_lines(block):
+        raise Held("index or log frontmatter has YAML comments with no place in the body")
+
+
+def _check_shapes(meta: dict) -> None:
+    """Trust fields must be shapes every v0.3 reader accepts (B2, M2)."""
+    gen = meta.get("generated")
+    if gen is not None:
+        if not (isinstance(gen, dict) and isinstance(gen.get("by"), str) and gen.get("by")
+                and _valid_moment(gen.get("at"))):
+            raise Held("generated is not a {by, at} event with a valid date")
+    ver = meta.get("verified")
+    if ver is not None:
+        if not isinstance(ver, list):
+            raise Held("verified is not a list of events")
+        for ev in ver:
+            if not (isinstance(ev, dict) and isinstance(ev.get("by"), str) and ACTOR_RE.match(ev["by"])
+                    and _valid_moment(ev.get("at"))):
+                raise Held("a verified event needs an actor id and a valid date")
+
+
 def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
     """Return (new text, record). Raises Held to leave the file unchanged."""
     steps = ctx["steps"]
@@ -790,18 +793,14 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
 
     source = text
     if "yaml" in steps:
-        text, repaired, how = core_gate(text, block, body, ctx.get("writer") == "brain")
+        text, repaired, _how = core_gate(text, block, body)
         if text != source:
             block, body = split_frontmatter(text)
             record["steps"].append("yaml")
             record["repaired"] = repaired
-            if how == "layout":
-                record["notes"].append("--writer brain: tags and links read as separate fields")
-                ctx["layout_accepted"].append(rel)
-            else:
-                record["notes"].append("old CLI strings quoted by the verified Core repair")
+            record["notes"].append("old CLI strings quoted by the verified Core repair")
     elif _is_cli_record(block, text):
-        core_gate(text, block, body, ctx.get("writer") == "brain")  # hold ambiguous records even when yaml is skipped
+        core_gate(text, block, body)  # hold ambiguous records even when yaml is skipped
 
     old, method = legacy_read(block)
     record["read"] = method
@@ -810,9 +809,18 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
         if fixed:
             record.setdefault("repaired", []).extend(fixed)
             record["notes"].append("--writer brain: plain values YAML typed as non-strings restored as strings")
-    lost = lost_spellings(block) if method == "yaml" and ctx.get("writer") != "brain" else []
+    lost = lost_spellings(block) if method == "yaml" else []
+    # --writer brain restores some spellings. Any path it did not restore to
+    # its exact source spelling still loses it (Tech Council B1).
+    lost = [p for p, spelling in lost if _at_path(old, p) != spelling]
+    if method == "lines":
+        _check_line_values(old)
 
     def keep_spelling():
+        # Checked only when the file would be rewritten, so a second run over
+        # migrated files stays a no-op.
+        if ctx.get("writer") == "brain" and method == "yaml":
+            _brain_list_boundaries(block)
         if lost:
             raise Held(f"plain value spelling would be lost: {', '.join(lost[:3])}")
 
@@ -826,6 +834,7 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
     if is_index and "index" in steps:
         keep_spelling()
         _no_old_comment(body)
+        _no_comments(block)
         new_body, added, leftover = step_index(old, body)
         new_body = _with_comment(new_body, leftover, added)
         _check_body(body, new_body, added, [])
@@ -835,6 +844,7 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
     if is_log and "log" in steps:
         keep_spelling()
         _no_old_comment(body)
+        _no_comments(block)
         new_body, added, dropped, leftover = step_log(old, body)
         new_body = _with_comment(new_body, leftover, added)
         _check_body(body, new_body, added, dropped)
@@ -883,7 +893,7 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
             _check_body(body, new_body, added_body, [])
             body = new_body
             record["steps"].append("edges")
-    comments = comment_lines(block) if strict_ok else []
+    comments = comment_lines(block)
 
     needs_yaml = not strict_ok
     if strict_ok and "yaml" in steps:
@@ -907,7 +917,12 @@ def migrate_text(rel: str, text: str, ctx: dict) -> tuple[str, dict]:
     if readback != meta:
         raise Held("the new frontmatter does not read back as the intended mapping")
     _check_lossless(old, meta)
+    _check_shapes(meta)
     new_text = new_fm + "\n" + body.lstrip("\r\n") if body.strip() else new_fm
+    try:
+        sbc.parse_frontmatter(new_text, require_canonical=True)
+    except sbc.FrontmatterError as exc:
+        raise Held(f"the new file does not pass the canonical reader: {str(exc)[:80]}") from exc
     if text.endswith("\n") and not new_text.endswith("\n"):
         new_text += "\n"
     return new_text, record
@@ -948,6 +963,12 @@ def _check_lossless(old: dict, new: dict) -> None:
 
 
 def _check_body(before: str, after: str, added: list[str], dropped: list[str]) -> None:
+    kept = _nonblank(before) - Counter(d.rstrip() for d in dropped)
+    clash = Counter(a.rstrip() for a in "\n".join(added).splitlines() if a.strip()) & kept
+    if clash:
+        # An added line equal to an existing one makes two inputs give one
+        # output (Tech Council H5).
+        raise Held(f"an added line already appears in the body: {next(iter(clash))[:60]!r}")
     lost = _nonblank(before) - _nonblank(after) - Counter(d.rstrip() for d in dropped)
     extra = _nonblank(after) - _nonblank(before) - Counter(a.rstrip() for a in "\n".join(added).splitlines())
     if lost or extra:
@@ -990,6 +1011,28 @@ def _write_atomic(path: Path, data: bytes, mode: int) -> None:
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
+    _fsync_dir(path.parent)
+
+
+_TMP_NAME = re.compile(r"\.okf-migrate-\d+-[0-9a-f]{12}\.tmp")
+LOCK = ".okf-migrate.lock"
+
+
+@contextlib.contextmanager
+def bundle_lock(bundle: Path):
+    """One apply or recover at a time per bundle (Tech Council H2)."""
+    import fcntl
+    fd = os.open(bundle / LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Held("another migrate apply or recover is running on this bundle") from None
+        yield
+        with contextlib.suppress(OSError):
+            os.unlink(bundle / LOCK)
+    finally:
+        os.close(fd)
 
 
 def _fsync_dir(path: Path) -> None:
@@ -1060,9 +1103,14 @@ def recover(bundle: Path) -> dict:
     if not journal.exists():
         return {"journal": False, "restored": [], "refused": []}
     for tmp in bundle.rglob(".okf-migrate-*.tmp"):
-        tmp.unlink()
+        if _TMP_NAME.fullmatch(tmp.name):  # only names _write_atomic makes (L6)
+            tmp.unlink()
     manifest = journal / "manifest.json"
     if not manifest.exists():
+        if (journal / "progress").exists():
+            # Files were replaced but the manifest is gone: keep everything (L2).
+            return {"journal": True, "restored": [], "refused": [
+                {"path": JOURNAL, "reason": "progress recorded but the manifest is missing"}]}
         # Killed before the manifest was published: nothing was replaced.
         shutil.rmtree(journal)
         return {"journal": True, "partial": True, "restored": [], "refused": []}
@@ -1113,7 +1161,6 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         "unmapped_status": Counter(),
         "replaced_by": replaced_by(bundle) if "lifecycle" in set(steps) else {},
         "writer": writer,
-        "layout_accepted": [],
     }
     changed, held, by_step, plans = [], [], Counter(), []
     total = 0
@@ -1121,13 +1168,19 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         total += 1
         rel = "/" + path.relative_to(bundle).as_posix()
         try:
+            if path.is_symlink() or any(p.is_symlink() for p in path.relative_to(bundle).parents
+                                        if str(p) != "." and (bundle / p).is_symlink()):
+                raise Held("symbolic link: replacing it would turn it into a regular file")
             raw = path.read_bytes()
+            if raw.startswith(b"\xef\xbb\xbf"):
+                raise Held("file starts with a byte order mark")
             text = raw.decode("utf-8")
             new, record = migrate_text(rel, text, ctx)
+            new.encode("utf-8")
         except Held as exc:
             held.append({"path": rel, "reason": str(exc)})
             continue
-        except (UnicodeDecodeError, yaml.YAMLError, OSError, sbc.FrontmatterError) as exc:
+        except (UnicodeError, yaml.YAMLError, OSError, sbc.FrontmatterError, RecursionError) as exc:
             held.append({"path": rel, "reason": f"{type(exc).__name__}: {str(exc).splitlines()[0][:120]}"})
             continue
         if new == text:
@@ -1144,7 +1197,6 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         "by_step": dict(sorted(by_step.items())),
         "unmapped_authors": dict(ctx["unmapped"].most_common()),
         "unmapped_status": dict(ctx["unmapped_status"].most_common()),
-        "layout_accepted": ctx["layout_accepted"],
         "changes": changed,
         "holds": held,
     }
@@ -1166,6 +1218,11 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         journal = _journal_open(bundle, plans)
     except Held as exc:
         report["error"] = str(exc)
+        return report
+    except OSError as exc:
+        # Nothing was replaced yet. Remove the partial journal (Tech Council M4).
+        shutil.rmtree(bundle / JOURNAL, ignore_errors=True)
+        report["error"] = f"could not write the journal: {type(exc).__name__}: {exc}"
         return report
     try:
         for n, (path, rel, old, new, mode) in enumerate(plans):
@@ -1327,7 +1384,12 @@ def main(argv=None) -> int:
         print(json.dumps({"error": f"bundle not found: {bundle}"}))
         return 2
     if args.cmd == "recover":
-        result = recover(bundle)
+        try:
+            with bundle_lock(bundle):
+                result = recover(bundle)
+        except Held as exc:
+            print(json.dumps({"error": str(exc)}))
+            return 4
         print(json.dumps(result, indent=2))
         return 0 if not result["refused"] else 1
     steps = [s for s in args.steps.split(",") if s]
@@ -1342,15 +1404,19 @@ def main(argv=None) -> int:
         print(json.dumps({"error": f"--now is not a valid ISO-8601 time: {args.now}"}))
         return 2
     actor_map = load_actor_map(args.actor_map)
-    report = run(bundle, apply=args.cmd == "apply", steps=steps, actor_map=actor_map, now=args.now,
-                 writer=args.writer)
+    try:
+        with (bundle_lock(bundle) if args.cmd == "apply" else contextlib.nullcontext()):
+            report = run(bundle, apply=args.cmd == "apply", steps=steps, actor_map=actor_map, now=args.now,
+                         writer=args.writer)
+    except Held as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 4
     if args.cmd == "detect":
         print(json.dumps({"needs_migration": report["changed"] > 0, "files": report["changed"],
                           "held": report["held"], "by_step": report["by_step"]}))
-        return 10 if report["changed"] or report["held"] else 0
+        return 10 if report["changed"] else 0
     if args.summary:
-        report = {k: v for k, v in report.items() if k not in ("changes", "holds", "layout_accepted")} | {
-            "layout_accepted": len(report["layout_accepted"]),
+        report = {k: v for k, v in report.items() if k not in ("changes", "holds")} | {
             "hold_reasons": dict(Counter(re.sub(r"\d+", "N", h["reason"])[:80] for h in report["holds"]).most_common(10))
         }
     print(json.dumps(report, indent=2, default=str))
