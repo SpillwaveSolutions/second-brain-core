@@ -125,8 +125,25 @@ class Writers(unittest.TestCase):
         (d / "concepts" / "old.md").write_text("---\ntitle: Old\n---\n")
         r = cli("init-bundle", "--bundle", str(d), "--title", "P")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertNotIn("okf_version", (d / "index.md").read_text())
+        self.assertIn('okf_version: "0.2"', (d / "index.md").read_text())  # hooks still find it
         self.assertIn("okf_migrate", json.loads(r.stdout)["note"])
+        e = Path(self.tmp.name) / "dotonly"
+        (e / ".github").mkdir(parents=True)
+        (e / ".github" / "README.md").write_text("# CI\n")
+        cli("init-bundle", "--bundle", str(e), "--title", "E")
+        self.assertIn('okf_version: "0.3"', (e / "index.md").read_text())  # dot folders do not count
+
+    def test_368_review2_init_keeps_empty_values_and_odd_roots(self):
+        root = self.bundle / "index.md"
+        text = '---\nokf_version: "0.2"\ntitle: Mine\ndescription: ""\n---\n\n# Mine\n'
+        root.write_text(text)
+        cli("init-bundle", "--bundle", str(self.bundle), "--title", "Other")
+        self.assertEqual(root.read_text(), text)  # an empty value is not missing
+        for odd in ("---\n{title: Mine}\n---\n\n# Mine\n", "---\r\ntitle: Mine\r\n---\r\n\r\n# Mine\r\n"):
+            root.write_bytes(odd.encode())
+            r = cli("init-bundle", "--bundle", str(self.bundle), "--title", "Other")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(root.read_bytes(), odd.encode())
 
     def test_368_review_license_must_be_spdx(self):
         d = Path(self.tmp.name) / "lic"

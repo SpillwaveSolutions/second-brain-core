@@ -1423,6 +1423,25 @@ class ConcurrentEdit(Exception):
     """A file changed between planning and writing."""
 
 
+def _fallback_paths(bundle: Path) -> int | None:
+    """Count W119 findings: path fields that resolve only through the v0.2 root fallback."""
+    tool = Path(__file__).resolve().parent.parent / "tools" / "okf-conformance" / "validate.py"
+    if not tool.is_file():
+        return None
+    import importlib.util  # noqa: PLC0415
+
+    spec = importlib.util.spec_from_file_location("okf_conformance_validate", tool)
+    module = importlib.util.module_from_spec(spec)
+    import sys as _sys  # noqa: PLC0415
+
+    _sys.modules.setdefault(spec.name, module)  # dataclasses look the module up by name
+    spec.loader.exec_module(module)
+    checker = module.Checker(bundle, _dt.datetime.now(_dt.timezone.utc))
+    checker.root_fallback = True  # what resolves today, before the declaration
+    checker.run()
+    return sum(1 for f in checker.findings if f.code == "W119")
+
+
 _VERSION_LINE = re.compile(r"^okf_version:[^\n]*$", re.M)
 
 
@@ -1450,14 +1469,27 @@ def _declare_root(bundle: Path, plans: list, changed: list, held: list, ctx: dic
     block, body = split_frontmatter(text)
     if block is None:
         return {"declared": False, "reason": "the root index.md has no frontmatter"}
-    meta = yaml.safe_load(block) or {}
+    try:
+        meta = strict_read(block) or {}  # the same reader as every other file (#368 review 2, H2)
+    except Exception as exc:  # noqa: BLE001 - any read failure refuses, never crashes
+        return {"declared": False, "reason": f"the root frontmatter does not read: {type(exc).__name__}"}
     if not isinstance(meta, dict):
         return {"declared": False, "reason": "the root index.md frontmatter is not a mapping"}
     if meta.get("okf_version") == DECLARED:
         return {"declared": True, "already": True}
     if "okf_version" in meta and meta["okf_version"] not in ("0.2", 0.2, 0.3):  # 0.3 unquoted gets quoted
         return {"declared": False, "reason": f"unexpected okf_version {meta['okf_version']!r}; left as is"}
+    fallback = _fallback_paths(bundle)
+    if fallback is None:
+        return {"declared": False, "reason": "the OKF validator is not installed next to this script"}
+    if fallback:
+        # Declaring 0.3 turns off the v0.2 root fallback (section 6.2), so a
+        # bare path field would stop resolving (#368 review 2, blocker).
+        return {"declared": False, "reason": f"{fallback} path fields resolve only through the v0.2 root fallback "
+                "(validator W119); write them as /<path>, then run apply again"}
     line = f'okf_version: "{DECLARED}"'
+    if "\r" in text:
+        return {"declared": False, "reason": "the root index.md has CRLF line ends; declare it by hand"}
     if block.strip() and not re.match(r"[A-Za-z_]", block.lstrip()):
         # Flow style, a document marker or a comment first: never splice (#368 review H2).
         return {"declared": False, "reason": "the root frontmatter is not a plain key list; declare it by hand"}
@@ -1470,8 +1502,8 @@ def _declare_root(bundle: Path, plans: list, changed: list, held: list, ctx: dic
     start = _OPEN.match(text).end()  # splice by position, never by search (H2)
     new_text = text[:start] + new_block + text[start + len(block):]
     try:
-        after = yaml.safe_load(split_frontmatter(new_text)[0]) or {}
-    except yaml.YAMLError:
+        after = strict_read(split_frontmatter(new_text)[0]) or {}
+    except Exception:  # noqa: BLE001
         return {"declared": False, "reason": "the declaration would not parse; left as is"}
     expected = dict(meta, okf_version=DECLARED)
     if after != expected or split_frontmatter(new_text)[1] != body:
@@ -1541,7 +1573,12 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
     # A quick check that found nothing walked every file, so it can still offer
     # the declaration to a bundle an earlier release migrated (#368 review H1).
     full_walk = not first or (not changed and not held)
-    declare = _declare_root(bundle, plans, changed, held, ctx) if "declare" in ctx["steps"] and full_walk else None
+    declare = None
+    if "declare" in ctx["steps"] and full_walk:
+        try:
+            declare = _declare_root(bundle, plans, changed, held, ctx)
+        except Exception as exc:  # noqa: BLE001 - the declaration never breaks plan, apply or detect
+            declare = {"declared": False, "reason": f"declare check failed: {type(exc).__name__}"}
     if declare and declare.get("planned"):
         by_step.update(["declare"])
     report = {

@@ -803,18 +803,24 @@ def cmd_init(args) -> int:
         # regeneration. Only missing title and description are added, as new
         # lines at the end of the block; nothing else is rewritten, and
         # okf_version is never raised here (okf_migrate declares it, #368).
-        text = root.read_text(encoding="utf-8")
+        text = root.read_bytes().decode("utf-8")  # raw: read_text would hide CRLF line ends
         meta, _body = parse_frontmatter(text)
+        # Only keys that are absent; an empty value is the owner's (review 2, H1).
         missing = {k: v for k, v in (("title", args.title), ("description", args.description or args.title))
-                   if meta.get(k) in (None, "")}
-        if missing and text.startswith("---\n") and "\n---" in text[3:]:
-            close = text.index("\n---", 3)
+                   if k not in meta}
+        bounds = _frontmatter_bounds(text)
+        block = text[bounds[0]:bounds[1]] if bounds else ""
+        plain = bool(re.match(r"[A-Za-z_]", block.lstrip())) and "\r" not in text
+        if missing and bounds and plain:
             added = dump_frontmatter(missing).strip().split("\n")[1:-1]
-            root.write_text(text[:close] + "\n" + "\n".join(added) + text[close:], encoding="utf-8")
+            insert = bounds[1]
+            prefix = "" if text[:insert].endswith("\n") else "\n"
+            root.write_bytes((text[:insert] + prefix + "\n".join(added) + "\n" + text[insert:]).encode("utf-8"))
         elif missing:
-            note = "the root index.md has no frontmatter block; left as is"
+            note = "the root index.md frontmatter is not a plain key list; left as is"
     else:
-        populated = any(p.suffix == ".md" for p in bundle.rglob("*.md")) if bundle.exists() else False
+        populated = bundle.exists() and any(
+            not any(part.startswith(".") for part in p.relative_to(bundle).parts) for p in bundle.rglob("*.md"))
         meta = {
             "title": args.title,
             "description": args.description or args.title,
@@ -824,7 +830,10 @@ def cmd_init(args) -> int:
         if populated:
             # Declaring 0.3 is a promise about every file; existing notes
             # are checked by okf_migrate, which declares once none is held.
+            # Declare the old version so hooks and validators still find the
+            # bundle; okf_migrate raises it to 0.3 (review 2, H3).
             note = "existing notes found: run okf_migrate.py apply to declare OKF 0.3"
+            meta = {"okf_version": "0.2", **meta}
         else:
             meta = {"okf_version": "0.3", **meta}
         root.parent.mkdir(parents=True, exist_ok=True)

@@ -410,6 +410,23 @@ class TestBundleRun(unittest.TestCase):
         m.run(self.bundle, apply=True, now=NOW)
         self.assertIn('okf_version: "0.3"\n', root.read_text())
 
+    def test_368_review2_fallback_paths_block_the_declaration(self):
+        (self.bundle / "docs").mkdir()
+        (self.bundle / "docs" / "data.txt").write_text("x\n")
+        (self.bundle / "concepts" / "r.md").write_text(
+            '---\ntype: Concept\ntitle: R\nresource: docs/data.txt\n---\n\n# R\n')
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertFalse(report["declare"]["declared"])
+        self.assertIn("W119", report["declare"]["reason"])
+        self.assertNotIn('okf_version: "0.3"', (self.bundle / "index.md").read_text())
+
+    def test_368_review2_odd_root_dates_never_crash(self):
+        root = self.bundle / "index.md"
+        root.write_text('---\nokf_version: "0.2"\ntitle: T\nx-date: 2026-02-30\n---\n\n# T\n')
+        for first in (False, True):
+            report = m.run(self.bundle, apply=False, now=NOW, first=first)
+            self.assertIn("declare", report if not first or not report["changed"] else {"declare": 1})
+
     def test_368_unknown_version_is_left_alone(self):
         root = self.bundle / "index.md"
         root.write_text('---\nokf_version: "1.0"\ntitle: T\n---\n\n# T\n')
