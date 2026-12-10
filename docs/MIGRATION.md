@@ -68,7 +68,7 @@ the whole bundle.
 | `declare` | #368 | The root `index.md` declares `okf_version: "0.3"` (OKF v0.3 section 8.1), but only when no file is held, because the declaration is a promise about every file. Only the `okf_version` line changes. An unknown version is left alone. The report says why a bundle was not declared. |
 | `edges` | #369 | Each `links` entry gets both `target` and `to` (same value) for one release. Every in-bundle edge that the body does not link yet gets a plain body link under `## Related`, so OKF-only readers see it. Lines are only added. An entry whose `target` and `to` disagree is held. |
 
-Pick steps with `--steps yaml,index`. The default runs all six.
+Pick steps with `--steps yaml,index`. The default runs all seven. `declare` runs only in a full run, never with a `--steps` subset.
 
 ## What a legacy value means
 

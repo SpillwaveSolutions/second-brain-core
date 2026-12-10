@@ -1434,6 +1434,9 @@ def _declare_root(bundle: Path, plans: list, changed: list, held: list, ctx: dic
     rest of the root frontmatter and the body are kept as they are.
     """
     root = bundle / "index.md"
+    if set(ctx["steps"]) != set(STEPS):
+        # A partial run leaves other steps undone, so it never declares (#368 review B1).
+        return {"declared": False, "reason": "declare runs only when every step runs"}
     if held:
         return {"declared": False, "reason": f"{len(held)} held files; fix them, then run apply again"}
     if not root.is_file() or root.is_symlink():
@@ -1452,17 +1455,24 @@ def _declare_root(bundle: Path, plans: list, changed: list, held: list, ctx: dic
         return {"declared": False, "reason": "the root index.md frontmatter is not a mapping"}
     if meta.get("okf_version") == DECLARED:
         return {"declared": True, "already": True}
-    if "okf_version" in meta and meta["okf_version"] not in ("0.2", 0.2):
+    if "okf_version" in meta and meta["okf_version"] not in ("0.2", 0.2, 0.3):  # 0.3 unquoted gets quoted
         return {"declared": False, "reason": f"unexpected okf_version {meta['okf_version']!r}; left as is"}
     line = f'okf_version: "{DECLARED}"'
+    if block.strip() and not re.match(r"[A-Za-z_]", block.lstrip()):
+        # Flow style, a document marker or a comment first: never splice (#368 review H2).
+        return {"declared": False, "reason": "the root frontmatter is not a plain key list; declare it by hand"}
     if _VERSION_LINE.search(block):
         if len(_VERSION_LINE.findall(block)) != 1:
             return {"declared": False, "reason": "okf_version appears more than once"}
         new_block = _VERSION_LINE.sub(line, block)
     else:
         new_block = line + "\n" + block
-    new_text = text.replace(block, new_block, 1)
-    after = yaml.safe_load(split_frontmatter(new_text)[0]) or {}
+    start = _OPEN.match(text).end()  # splice by position, never by search (H2)
+    new_text = text[:start] + new_block + text[start + len(block):]
+    try:
+        after = yaml.safe_load(split_frontmatter(new_text)[0]) or {}
+    except yaml.YAMLError:
+        return {"declared": False, "reason": "the declaration would not parse; left as is"}
     expected = dict(meta, okf_version=DECLARED)
     if after != expected or split_frontmatter(new_text)[1] != body:
         return {"declared": False, "reason": "the declaration would change more than okf_version; left as is"}
@@ -1528,7 +1538,10 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         plans.append((path, rel, raw, new.encode("utf-8"), _mode(path)))
         if first:
             break
-    declare = _declare_root(bundle, plans, changed, held, ctx) if "declare" in ctx["steps"] and not first else None
+    # A quick check that found nothing walked every file, so it can still offer
+    # the declaration to a bundle an earlier release migrated (#368 review H1).
+    full_walk = not first or (not changed and not held)
+    declare = _declare_root(bundle, plans, changed, held, ctx) if "declare" in ctx["steps"] and full_walk else None
     if declare and declare.get("planned"):
         by_step.update(["declare"])
     report = {

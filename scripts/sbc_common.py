@@ -787,38 +787,54 @@ def cmd_move(args) -> int:
     return 0
 
 
+_SPDX_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+-]*(?: (?:AND|OR|WITH) [A-Za-z0-9][A-Za-z0-9.+-]*)*")
+
+
 def cmd_init(args) -> int:
     bundle = resolve_bundle(args.bundle)
     catalogs = args.catalogs.split(",") if args.catalogs else []
     root = bundle / "index.md"
+    if not _SPDX_ID.fullmatch(args.license or ""):
+        print(json.dumps({"ok": False, "error": f"--license must be an SPDX id, got {args.license!r}"}))
+        return 2
+    note = None
     if root.exists():
-        # OKF v0.3 section 8.1: keep the root frontmatter on regeneration. Only
-        # missing keys are filled; okf_version is never raised here, because
-        # declaring "0.3" is a promise about every file (okf_migrate declares
-        # it once nothing is held, #368).
-        meta, body = parse_frontmatter(root.read_text(encoding="utf-8"))
-        missing = {"title": args.title, "description": args.description or args.title}
-        filled = {k: v for k, v in missing.items() if meta.get(k) in (None, "")}
-        if filled:
-            meta.update(filled)
-            write_concept(root, meta, body)
+        # OKF v0.3 section 8.1: keep the root frontmatter and body on
+        # regeneration. Only missing title and description are added, as new
+        # lines at the end of the block; nothing else is rewritten, and
+        # okf_version is never raised here (okf_migrate declares it, #368).
+        text = root.read_text(encoding="utf-8")
+        meta, _body = parse_frontmatter(text)
+        missing = {k: v for k, v in (("title", args.title), ("description", args.description or args.title))
+                   if meta.get(k) in (None, "")}
+        if missing and text.startswith("---\n") and "\n---" in text[3:]:
+            close = text.index("\n---", 3)
+            added = dump_frontmatter(missing).strip().split("\n")[1:-1]
+            root.write_text(text[:close] + "\n" + "\n".join(added) + text[close:], encoding="utf-8")
+        elif missing:
+            note = "the root index.md has no frontmatter block; left as is"
     else:
-        write_concept(
-            root,
-            {
-                "okf_version": "0.3",
-                "title": args.title,
-                "description": args.description or args.title,
-                "license": args.license,
-                "timestamp": now_iso(),
-            },
-            f"# {args.title}\n\nShared second-brain bundle. Progressive disclosure starts here.\n",
-        )
+        populated = any(p.suffix == ".md" for p in bundle.rglob("*.md")) if bundle.exists() else False
+        meta = {
+            "title": args.title,
+            "description": args.description or args.title,
+            "license": args.license,
+            "timestamp": now_iso(),
+        }
+        if populated:
+            # Declaring 0.3 is a promise about every file; existing notes
+            # are checked by okf_migrate, which declares once none is held.
+            note = "existing notes found: run okf_migrate.py apply to declare OKF 0.3"
+        else:
+            meta = {"okf_version": "0.3", **meta}
+        root.parent.mkdir(parents=True, exist_ok=True)
+        root.write_text(dump_frontmatter(meta) + "\n# " + str(args.title)
+                        + "\n\nShared second-brain bundle. Progressive disclosure starts here.\n", encoding="utf-8")
     if not (bundle / "log.md").exists():
         append_log(bundle, "bundle initialized")
     for cat in catalogs:
         catalog_index(bundle, cat.strip(), cat.strip().replace("-", " ").title())
-    print(json.dumps({"ok": True, "bundle": str(bundle), "catalogs": catalogs}))
+    print(json.dumps({"ok": True, "bundle": str(bundle), "catalogs": catalogs, **({"note": note} if note else {})}))
     return 0
 
 

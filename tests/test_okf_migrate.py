@@ -368,6 +368,48 @@ class TestBundleRun(unittest.TestCase):
         self.assertEqual(root.read_text(), '---\nokf_version: "0.3"\ntitle: T\ndescription: D\nlicense: MIT\n'
                          'timestamp: "2026-01-01T00:00:00Z"\nx-team-note: keep\n---\n\n# T\n\nBody kept.\n')
 
+    def test_368_review_b1_step_subset_never_declares(self):
+        report = m.run(self.bundle, apply=True, now=NOW, steps=("declare",))
+        self.assertFalse(report["declare"]["declared"])
+        self.assertEqual(report["changed"], 0)
+        self.assertNotIn('okf_version: "0.3"', (self.bundle / "index.md").read_text())
+        r = subprocess.run([sys.executable, str(SCRIPT), "apply", "--steps", "declare", "--bundle", str(self.bundle),
+                            "--now", NOW], capture_output=True, text=True)
+        self.assertNotIn('okf_version: "0.3"', (self.bundle / "index.md").read_text(), r.stdout)
+
+    def test_368_review_h1_quick_detect_offers_the_declaration(self):
+        m.run(self.bundle, apply=True, now=NOW)
+        root = self.bundle / "index.md"
+        root.write_text(root.read_text().replace('okf_version: "0.3"', 'okf_version: "0.2"'))
+        quick = m.run(self.bundle, apply=False, now=NOW, first=True)
+        self.assertEqual(quick["changed"], 1)
+        self.assertEqual(quick["by_step"], {"declare": 1})
+        r = subprocess.run([sys.executable, str(SCRIPT), "detect", "--quick", "--bundle", str(self.bundle),
+                            "--now", NOW], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 10, r.stdout)
+
+    def test_368_review_h2_odd_root_blocks_are_refused_not_crashed(self):
+        root = self.bundle / "index.md"
+        for block in ("{okf_version: '0.2', title: T}\n", "# note\nokf_version: '0.2'\n"):
+            root.write_text("---\n" + block + "---\n\n# T\n")
+            before = root.read_text()
+            report = m.run(self.bundle, apply=False, now=NOW)
+            self.assertFalse(report["declare"]["declared"], block)
+            self.assertEqual(root.read_text(), before)
+
+    def test_368_review_empty_root_block_is_held_not_crashed(self):
+        root = self.bundle / "index.md"
+        root.write_text("---\n---\n\n# T\n")
+        report = m.run(self.bundle, apply=True, now=NOW)  # held by the yaml step, never a crash
+        self.assertFalse(report["declare"]["declared"])
+        self.assertEqual(root.read_text(), "---\n---\n\n# T\n")
+
+    def test_368_review_unquoted_version_is_quoted(self):
+        root = self.bundle / "index.md"
+        root.write_text("---\nokf_version: 0.3\ntitle: T\n---\n\n# T\n")
+        m.run(self.bundle, apply=True, now=NOW)
+        self.assertIn('okf_version: "0.3"\n', root.read_text())
+
     def test_368_unknown_version_is_left_alone(self):
         root = self.bundle / "index.md"
         root.write_text('---\nokf_version: "1.0"\ntitle: T\n---\n\n# T\n')

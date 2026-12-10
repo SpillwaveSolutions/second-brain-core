@@ -108,6 +108,35 @@ class Writers(unittest.TestCase):
         self.assertEqual(meta["description"], "Other")  # only a missing key is filled
         self.assertIn("My body.", body)
 
+    def test_368_review_init_keeps_body_and_links_byte_for_byte(self):
+        root = self.bundle / "index.md"
+        text = ('---\nokf_version: "0.2"\ntitle: Mine\nlinks:\n  - target: /concepts/x.md\n    rel: about\n---\n\n'
+                "# Mine\n\nNo related section here.\n")
+        root.write_text(text)
+        r = cli("init-bundle", "--bundle", str(self.bundle), "--title", "Other")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        after = root.read_text()
+        self.assertEqual(after.replace("description: Other\n", ""), text)
+        self.assertNotIn("## Related", after)
+
+    def test_368_review_init_on_populated_folder_does_not_declare(self):
+        d = Path(self.tmp.name) / "populated"
+        (d / "concepts").mkdir(parents=True)
+        (d / "concepts" / "old.md").write_text("---\ntitle: Old\n---\n")
+        r = cli("init-bundle", "--bundle", str(d), "--title", "P")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("okf_version", (d / "index.md").read_text())
+        self.assertIn("okf_migrate", json.loads(r.stdout)["note"])
+
+    def test_368_review_license_must_be_spdx(self):
+        d = Path(self.tmp.name) / "lic"
+        r = cli("init-bundle", "--bundle", str(d), "--title", "L", "--license", "my own terms")
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse((d / "index.md").exists())
+        r = cli("init-bundle", "--bundle", str(d), "--title", "L", "--license", "Apache-2.0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("license: Apache-2.0", (d / "index.md").read_text())
+
     def test_round12_verify_accepts_verified_null(self):
         """Tech Council round 12 F2: verified: null means no review yet."""
         dest = self.bundle / "concepts" / "a.md"

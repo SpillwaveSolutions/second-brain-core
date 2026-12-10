@@ -8,6 +8,12 @@
   and fills only missing keys; it never raises the version. The migration
   has a `declare` step that sets the root to `"0.3"` once no file is held.
   The sample bundle declares `"0.3"` with an MIT license.
+  Review fixes: `declare` runs only in a full run, never with a `--steps`
+  subset; `detect --quick` offers it to a bundle an earlier release
+  migrated; an unusual root block is refused, not crashed on, and an
+  unquoted `0.3` is quoted. `init-bundle` adds missing keys as new lines
+  without rewriting links or the body, checks `--license` is an SPDX id,
+  and does not declare `"0.3"` on a folder that already holds notes.
 
 ## 0.4.0 (2026-12-08)
 
