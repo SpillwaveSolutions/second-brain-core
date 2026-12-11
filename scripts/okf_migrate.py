@@ -1460,7 +1460,19 @@ def _fallback_paths(bundle: Path) -> dict | None:
     checker.root_fallback = True  # what resolves today, before the declaration
     checker.run()
     counts = Counter(f.code for f in checker.findings if f.code in ("W119", "E002"))
-    return {"W119": counts["W119"], "E002": counts["E002"]}
+    # The migration opens frontmatter on "---" with trailing blanks; the
+    # validator needs an exact "---" line. A file the migration reads as a
+    # concept but the validator reads as plain Markdown hides its path fields
+    # from the W119 count, and a root read that way stays W125 (#368 review 4).
+    fences = 0
+    for path in bundle_files(bundle):
+        try:
+            text = path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeError):
+            continue  # unreadable files are held by the walk itself
+        if _OPEN.match(text) and module.split_frontmatter(text.lstrip("\ufeff"))[0] == "absent":
+            fences += 1
+    return {"W119": counts["W119"], "E002": counts["E002"], "fence": fences}
 
 
 _VERSION_LINE = re.compile(r"^okf_version:[^\n]*$", re.M)
@@ -1508,7 +1520,7 @@ def _declare_root(bundle: Path, plans: list, changed: list, held: list, ctx: dic
     if "okf_version" in meta and meta["okf_version"] not in ("0.2", 0.2, 0.3):  # 0.3 unquoted gets quoted
         return {"declared": False, "reason": f"unexpected okf_version {meta['okf_version']!r}; left as is"}
     license_id = meta.get("license")
-    if not isinstance(license_id, str) or not license_id.strip():
+    if not isinstance(license_id, str) or not sbc._SPDX_ID.fullmatch(license_id.strip()):
         # Section 8.1 asks the root for a license; the #368 done list needs one.
         # The migration never picks a license for the owner (#368 review 3, medium).
         return {"declared": False, "reason": "the root index.md has no license; add license: <SPDX id> "
@@ -1516,6 +1528,10 @@ def _declare_root(bundle: Path, plans: list, changed: list, held: list, ctx: dic
     found = _fallback_paths(bundle)
     if found is None:
         return {"declared": False, "reason": "the OKF validator is not installed next to this script"}
+    if found["fence"]:
+        return {"declared": False, "reason": f"{found['fence']} files open frontmatter with a '---' line that has "
+                "trailing blanks, which the OKF validator does not read as frontmatter; write a plain '---', "
+                "then run apply again"}
     if found["E002"]:
         return {"declared": False, "reason": f"{found['E002']} files have frontmatter the validator cannot parse "
                 "(validator E002); fix them, then run apply again"}
@@ -1533,7 +1549,9 @@ def _declare_root(bundle: Path, plans: list, changed: list, held: list, ctx: dic
     if _VERSION_LINE.search(block):
         if len(_VERSION_LINE.findall(block)) != 1:
             return {"declared": False, "reason": "okf_version appears more than once"}
-        new_block = _VERSION_LINE.sub(line, block)
+        current = _VERSION_LINE.search(block).group(0)
+        comment = re.search(r"\s+#.*$", current)  # an inline comment stays (#368 review 4)
+        new_block = _VERSION_LINE.sub(lambda _m: line + (comment.group(0) if comment else ""), block)
     else:
         new_block = line + "\n" + block
     start = _OPEN.match(text).end()  # splice by position, never by search (H2)
@@ -1909,7 +1927,8 @@ def main(argv=None) -> int:
     if args.cmd == "detect":
         print(json.dumps({"needs_migration": report["changed"] > 0, "files": report["changed"],
                           "held": report["held"], "by_step": report["by_step"],
-                          "quick": bool(report.get("quick"))}))
+                          "quick": bool(report.get("quick")),
+                          **({"declare": report["declare"]} if "declare" in report else {})}))
         return 10 if report["changed"] else 0
     if args.summary:
         report = {k: v for k, v in report.items() if k not in ("changes", "holds")} | {
