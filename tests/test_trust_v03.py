@@ -93,6 +93,85 @@ class Writers(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("outside the bundle", r.stdout)
 
+    def test_368_init_declares_and_keeps_root_frontmatter(self):
+        root = self.bundle / "index.md"
+        meta = parse_frontmatter(root.read_text())[0]
+        self.assertEqual((meta["okf_version"], meta["license"]), ("0.3", "MIT"))
+        self.assertIn('okf_version: "0.3"', root.read_text())
+        root.write_text('---\nokf_version: "0.2"\ntitle: Mine\nx-team-note: keep\n---\n\n# Mine\n\nMy body.\n')
+        r = cli("init-bundle", "--bundle", str(self.bundle), "--title", "Other", "--catalogs", "concepts")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        meta, body = parse_frontmatter(root.read_text())
+        self.assertEqual(meta["okf_version"], "0.2")  # never raised by init
+        self.assertEqual(meta["title"], "Mine")
+        self.assertEqual(meta["x-team-note"], "keep")
+        self.assertEqual(meta["description"], "Other")  # only a missing key is filled
+        self.assertIn("My body.", body)
+
+    def test_368_review_init_keeps_body_and_links_byte_for_byte(self):
+        root = self.bundle / "index.md"
+        text = ('---\nokf_version: "0.2"\ntitle: Mine\nlinks:\n  - target: /concepts/x.md\n    rel: about\n---\n\n'
+                "# Mine\n\nNo related section here.\n")
+        root.write_text(text)
+        r = cli("init-bundle", "--bundle", str(self.bundle), "--title", "Other")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        after = root.read_text()
+        self.assertEqual(after.replace("description: Other\n", ""), text)
+        self.assertNotIn("## Related", after)
+
+    def test_368_review_init_on_populated_folder_does_not_declare(self):
+        d = Path(self.tmp.name) / "populated"
+        (d / "concepts").mkdir(parents=True)
+        (d / "concepts" / "old.md").write_text("---\ntitle: Old\n---\n")
+        r = cli("init-bundle", "--bundle", str(d), "--title", "P")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('okf_version: "0.2"', (d / "index.md").read_text())  # hooks still find it
+        self.assertIn("okf_migrate", json.loads(r.stdout)["note"])
+        e = Path(self.tmp.name) / "dotonly"
+        (e / ".github").mkdir(parents=True)
+        (e / ".github" / "README.md").write_text("# CI\n")
+        cli("init-bundle", "--bundle", str(e), "--title", "E")
+        self.assertIn('okf_version: "0.3"', (e / "index.md").read_text())  # dot folders do not count
+
+    def test_368_review2_init_keeps_empty_values_and_odd_roots(self):
+        root = self.bundle / "index.md"
+        text = '---\nokf_version: "0.2"\ntitle: Mine\ndescription: ""\n---\n\n# Mine\n'
+        root.write_text(text)
+        cli("init-bundle", "--bundle", str(self.bundle), "--title", "Other")
+        self.assertEqual(root.read_text(), text)  # an empty value is not missing
+        for odd in ("---\n{title: Mine}\n---\n\n# Mine\n", "---\r\ntitle: Mine\r\n---\r\n\r\n# Mine\r\n"):
+            root.write_bytes(odd.encode())
+            r = cli("init-bundle", "--bundle", str(self.bundle), "--title", "Other")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(root.read_bytes(), odd.encode())
+
+    def test_368_review3_init_never_writes_after_a_yaml_end_marker(self):
+        root = self.bundle / "index.md"
+        text = '---\nokf_version: "0.2"\ntitle: Mine\n...\n---\n\n# Mine\n'
+        root.write_text(text)
+        r = cli("init-bundle", "--bundle", str(self.bundle), "--title", "Other")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(root.read_text(), text)
+        self.assertIn("left as is", json.loads(r.stdout)["note"])
+
+    def test_368_review3_init_fills_an_empty_root_block(self):
+        root = self.bundle / "index.md"
+        root.write_text("---\n---\n\n# Mine\n")
+        r = cli("init-bundle", "--bundle", str(self.bundle), "--title", "Other")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        meta, body = parse_frontmatter(root.read_text())
+        self.assertEqual((meta["title"], meta["description"]), ("Other", "Other"))
+        self.assertIn("# Mine", body)
+
+    def test_368_review_license_must_be_spdx(self):
+        d = Path(self.tmp.name) / "lic"
+        r = cli("init-bundle", "--bundle", str(d), "--title", "L", "--license", "my own terms")
+        self.assertEqual(r.returncode, 2)
+        self.assertFalse((d / "index.md").exists())
+        r = cli("init-bundle", "--bundle", str(d), "--title", "L", "--license", "Apache-2.0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("license: Apache-2.0", (d / "index.md").read_text())
+
     def test_round12_verify_accepts_verified_null(self):
         """Tech Council round 12 F2: verified: null means no review yet."""
         dest = self.bundle / "concepts" / "a.md"

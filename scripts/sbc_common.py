@@ -787,24 +787,74 @@ def cmd_move(args) -> int:
     return 0
 
 
+_SPDX_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+-]*(?: (?:AND|OR|WITH) [A-Za-z0-9][A-Za-z0-9.+-]*)*")
+
+
 def cmd_init(args) -> int:
     bundle = resolve_bundle(args.bundle)
     catalogs = args.catalogs.split(",") if args.catalogs else []
-    write_concept(
-        bundle / "index.md",
-        {
-            "okf_version": "0.2",
+    root = bundle / "index.md"
+    if not _SPDX_ID.fullmatch(args.license or ""):
+        print(json.dumps({"ok": False, "error": f"--license must be an SPDX id, got {args.license!r}"}))
+        return 2
+    note = None
+    if root.exists():
+        # OKF v0.3 section 8.1: keep the root frontmatter and body on
+        # regeneration. Only missing title and description are added, as new
+        # lines at the end of the block; nothing else is rewritten, and
+        # okf_version is never raised here (okf_migrate declares it, #368).
+        text = root.read_bytes().decode("utf-8")  # raw: read_text would hide CRLF line ends
+        meta, _body = parse_frontmatter(text)
+        # Only keys that are absent; an empty value is the owner's (review 2, H1).
+        missing = {k: v for k, v in (("title", args.title), ("description", args.description or args.title))
+                   if k not in meta}
+        bounds = _frontmatter_bounds(text)
+        block = text[bounds[0]:bounds[1]] if bounds else ""
+        # An empty block takes new keys too (#368 review 3, low).
+        plain = (not block.strip() or bool(re.match(r"[A-Za-z_]", block.lstrip()))) and "\r" not in text
+        if missing and bounds and plain:
+            added = dump_frontmatter(missing).strip().split("\n")[1:-1]
+            insert = bounds[1]
+            prefix = "" if text[:insert].endswith("\n") else "\n"
+            new_text = text[:insert] + prefix + "\n".join(added) + "\n" + text[insert:]
+            # Reparse before writing: lines after a YAML "..." end marker, or any
+            # other surprise, must not reach disk (#368 review 3, medium).
+            try:
+                after, after_body = parse_frontmatter(new_text)
+            except FrontmatterError:
+                after, after_body = None, None
+            if after == dict(meta, **missing) and after_body == _body:
+                root.write_bytes(new_text.encode("utf-8"))
+            else:
+                note = "adding title or description would change more than those keys; left as is"
+        elif missing:
+            note = "the root index.md frontmatter is not a plain key list; left as is"
+    else:
+        populated = bundle.exists() and any(
+            not any(part.startswith(".") for part in p.relative_to(bundle).parts) for p in bundle.rglob("*.md"))
+        meta = {
             "title": args.title,
             "description": args.description or args.title,
+            "license": args.license,
             "timestamp": now_iso(),
-        },
-        f"# {args.title}\n\nShared second-brain bundle. Progressive disclosure starts here.\n",
-    )
+        }
+        if populated:
+            # Declaring 0.3 is a promise about every file; existing notes
+            # are checked by okf_migrate, which declares once none is held.
+            # Declare the old version so hooks and validators still find the
+            # bundle; okf_migrate raises it to 0.3 (review 2, H3).
+            note = "existing notes found: run okf_migrate.py apply to declare OKF 0.3"
+            meta = {"okf_version": "0.2", **meta}
+        else:
+            meta = {"okf_version": "0.3", **meta}
+        root.parent.mkdir(parents=True, exist_ok=True)
+        root.write_text(dump_frontmatter(meta) + "\n# " + str(args.title)
+                        + "\n\nShared second-brain bundle. Progressive disclosure starts here.\n", encoding="utf-8")
     if not (bundle / "log.md").exists():
         append_log(bundle, "bundle initialized")
     for cat in catalogs:
         catalog_index(bundle, cat.strip(), cat.strip().replace("-", " ").title())
-    print(json.dumps({"ok": True, "bundle": str(bundle), "catalogs": catalogs}))
+    print(json.dumps({"ok": True, "bundle": str(bundle), "catalogs": catalogs, **({"note": note} if note else {})}))
     return 0
 
 
@@ -1233,6 +1283,7 @@ def main():
     i.add_argument("--title", default="Second Brain")
     i.add_argument("--description", default="")
     i.add_argument("--catalogs", default="")
+    i.add_argument("--license", default="MIT", help="SPDX license for a new bundle (default MIT)")
 
     w = sub.add_parser("write")
     w.add_argument("--bundle", default="")

@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+- Declare OKF v0.3 (planning-board #368). `init-bundle` writes a new root
+  `index.md` with `okf_version: "0.3"` and `license: MIT` (`--license` to
+  change it). On an existing bundle it keeps the root frontmatter and body
+  and adds only a missing `title` or `description`; it never raises the
+  version. The migration
+  has a `declare` step that sets the root to `"0.3"` once no file is held.
+  The sample bundle declares `"0.3"` with an MIT license.
+  Review fixes: `declare` runs only in a full run, never with a `--steps`
+  subset; `detect --quick` offers it to a bundle an earlier release
+  migrated; an unusual root block is refused, not crashed on, and an
+  unquoted `0.3` is quoted. `init-bundle` adds missing keys as new lines
+  without rewriting links or the body, checks `--license` is an SPDX id,
+  and does not declare `"0.3"` on a folder that already holds notes.
+  Review 2 fixes: `declare` also refuses while any path field still
+  resolves only through the v0.2 root fallback (validator W119), reads the
+  root with the same strict reader as every other file, and refuses a CRLF
+  root. `init-bundle` treats an empty value as present, leaves a CRLF or
+  flow-style root untouched, writes `okf_version: "0.2"` on a folder that
+  already holds notes (so hooks still find it), and ignores dot folders
+  such as `.github` when it checks for notes.
+  Review 3 fixes: the W119 check resolves the bundle path first, so a
+  relative or symlinked `--bundle` is counted. `declare` waits until a run
+  changes no other file, so the validator reads repaired files from disk:
+  a bundle that needs repairs declares on its second `apply`. It also
+  refuses while the validator reports E002 or the root has no `license`.
+  `init-bundle` reparses before it writes, so it never adds keys after a
+  YAML `...` end marker, and it fills an empty root block.
+
 ## 0.4.0 (2026-12-08)
 
 OKF v0.3 release. What changes for you:

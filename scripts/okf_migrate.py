@@ -75,7 +75,8 @@ import sbc_common as sbc  # noqa: E402
 
 MIGRATION_ACTOR = "okf-migrate/0.3"
 LEGACY_KEY = "x-sbc-legacy"
-STEPS = ("yaml", "index", "log", "trust", "edges", "lifecycle")
+STEPS = ("yaml", "index", "log", "trust", "edges", "lifecycle", "declare")
+DECLARED = "0.3"
 JOURNAL = ".okf-migrate-journal"
 TOMBSTONE = ".okf-migrate-journal.done"
 _OWN_COMMENT = re.compile(r"^<!-- x-sbc-legacy: \{.*\} -->$")  # the line this tool writes
@@ -1422,6 +1423,139 @@ class ConcurrentEdit(Exception):
     """A file changed between planning and writing."""
 
 
+_VALIDATOR = None
+
+
+def _validator():
+    """Load the vendored OKF validator once per process (#368 review 3, low)."""
+    global _VALIDATOR  # noqa: PLW0603
+    if _VALIDATOR is None:
+        tool = Path(__file__).resolve().parent.parent / "tools" / "okf-conformance" / "validate.py"
+        if not tool.is_file():
+            return None
+        import importlib.util  # noqa: PLC0415
+        import sys as _sys  # noqa: PLC0415
+
+        spec = importlib.util.spec_from_file_location("okf_conformance_validate", tool)
+        module = importlib.util.module_from_spec(spec)
+        _sys.modules.setdefault(spec.name, module)  # dataclasses look the module up by name
+        spec.loader.exec_module(module)
+        _VALIDATOR = module
+    return _VALIDATOR
+
+
+def _fallback_paths(bundle: Path) -> dict | None:
+    """Count blocking validator findings before the declaration.
+
+    W119: a path field resolves only through the v0.2 root fallback.
+    E002: frontmatter does not parse, so its path fields were never checked.
+    The bundle is resolved first, as validate.py main does: the checker skips
+    every file whose resolved path is not inside its bundle, so a relative or
+    symlinked --bundle would count nothing (#368 review 3, blocker 1).
+    """
+    module = _validator()
+    if module is None:
+        return None
+    checker = module.Checker(bundle.resolve(), _dt.datetime.now(_dt.timezone.utc))
+    checker.root_fallback = True  # what resolves today, before the declaration
+    checker.run()
+    counts = Counter(f.code for f in checker.findings if f.code in ("W119", "E002"))
+    return {"W119": counts["W119"], "E002": counts["E002"]}
+
+
+_VERSION_LINE = re.compile(r"^okf_version:[^\n]*$", re.M)
+
+
+def _declare_root(bundle: Path, plans: list, changed: list, held: list, ctx: dict) -> dict:
+    """Declare okf_version "0.3" on the root index once every file conforms (#368).
+
+    Declaring 0.3 is a promise about every file (OKF v0.3 section 8.1), so it
+    happens only when no file is held. Only the okf_version line changes; the
+    rest of the root frontmatter and the body are kept as they are.
+    """
+    root = bundle / "index.md"
+    if set(ctx["steps"]) != set(STEPS):
+        # A partial run leaves other steps undone, so it never declares (#368 review B1).
+        return {"declared": False, "reason": "declare runs only when every step runs"}
+    if held:
+        return {"declared": False, "reason": f"{len(held)} held files; fix them, then run apply again"}
+    pending = [plan[1] for plan in plans if plan[1] != "/index.md"]
+    if pending:
+        # The validator reads the files on disk, before this run's repairs. A
+        # repaired file can carry a bare path the checker never saw, so declare
+        # only on a run that changes nothing but the root (#368 review 3, blocker 2).
+        return {"declared": False, "reason": f"{len(pending)} files change in this run; "
+                "run apply again to declare once they are written"}
+    if not root.is_file() or root.is_symlink():
+        return {"declared": False, "reason": "no root index.md"}
+    planned = next((i for i, plan in enumerate(plans) if plan[1] == "/index.md"), None)
+    if planned is not None:
+        text = plans[planned][3].decode("utf-8")
+    else:
+        raw = root.read_bytes()
+        text = raw.decode("utf-8")
+    block, body = split_frontmatter(text)
+    if block is None:
+        return {"declared": False, "reason": "the root index.md has no frontmatter"}
+    try:
+        meta = strict_read(block) or {}  # the same reader as every other file (#368 review 2, H2)
+    except Exception as exc:  # noqa: BLE001 - any read failure refuses, never crashes
+        return {"declared": False, "reason": f"the root frontmatter does not read: {type(exc).__name__}"}
+    if not isinstance(meta, dict):
+        return {"declared": False, "reason": "the root index.md frontmatter is not a mapping"}
+    if meta.get("okf_version") == DECLARED:
+        return {"declared": True, "already": True}
+    if "okf_version" in meta and meta["okf_version"] not in ("0.2", 0.2, 0.3):  # 0.3 unquoted gets quoted
+        return {"declared": False, "reason": f"unexpected okf_version {meta['okf_version']!r}; left as is"}
+    license_id = meta.get("license")
+    if not isinstance(license_id, str) or not license_id.strip():
+        # Section 8.1 asks the root for a license; the #368 done list needs one.
+        # The migration never picks a license for the owner (#368 review 3, medium).
+        return {"declared": False, "reason": "the root index.md has no license; add license: <SPDX id> "
+                "(for example MIT), then run apply again"}
+    found = _fallback_paths(bundle)
+    if found is None:
+        return {"declared": False, "reason": "the OKF validator is not installed next to this script"}
+    if found["E002"]:
+        return {"declared": False, "reason": f"{found['E002']} files have frontmatter the validator cannot parse "
+                "(validator E002); fix them, then run apply again"}
+    if found["W119"]:
+        # Declaring 0.3 turns off the v0.2 root fallback (section 6.2), so a
+        # bare path field would stop resolving (#368 review 2, blocker).
+        return {"declared": False, "reason": f"{found['W119']} path fields resolve only through the v0.2 root "
+                "fallback (validator W119); write them as /<path>, then run apply again"}
+    line = f'okf_version: "{DECLARED}"'
+    if "\r" in text:
+        return {"declared": False, "reason": "the root index.md has CRLF line ends; declare it by hand"}
+    if block.strip() and not re.match(r"[A-Za-z_]", block.lstrip()):
+        # Flow style, a document marker or a comment first: never splice (#368 review H2).
+        return {"declared": False, "reason": "the root frontmatter is not a plain key list; declare it by hand"}
+    if _VERSION_LINE.search(block):
+        if len(_VERSION_LINE.findall(block)) != 1:
+            return {"declared": False, "reason": "okf_version appears more than once"}
+        new_block = _VERSION_LINE.sub(line, block)
+    else:
+        new_block = line + "\n" + block
+    start = _OPEN.match(text).end()  # splice by position, never by search (H2)
+    new_text = text[:start] + new_block + text[start + len(block):]
+    try:
+        after = strict_read(split_frontmatter(new_text)[0]) or {}
+    except Exception:  # noqa: BLE001
+        return {"declared": False, "reason": "the declaration would not parse; left as is"}
+    expected = dict(meta, okf_version=DECLARED)
+    if after != expected or split_frontmatter(new_text)[1] != body:
+        return {"declared": False, "reason": "the declaration would change more than okf_version; left as is"}
+    if planned is not None:
+        path, rel, raw, _new, mode = plans[planned]
+        plans[planned] = (path, rel, raw, new_text.encode("utf-8"), mode)
+        record = next(r for r in changed if r["path"] == "/index.md")
+        record["steps"].append("declare")
+    else:
+        plans.append((root, "/index.md", raw, new_text.encode("utf-8"), _mode(root)))
+        changed.append({"path": "/index.md", "steps": ["declare"], "notes": []})
+    return {"declared": True, "planned": True}
+
+
 def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fault=None,
         first: bool = False) -> dict:
     """Plan every file, then (with apply) write them all or none.
@@ -1473,6 +1607,17 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         plans.append((path, rel, raw, new.encode("utf-8"), _mode(path)))
         if first:
             break
+    # A quick check that found nothing walked every file, so it can still offer
+    # the declaration to a bundle an earlier release migrated (#368 review H1).
+    full_walk = not first or (not changed and not held)
+    declare = None
+    if "declare" in ctx["steps"] and full_walk:
+        try:
+            declare = _declare_root(bundle, plans, changed, held, ctx)
+        except Exception as exc:  # noqa: BLE001 - the declaration never breaks plan, apply or detect
+            declare = {"declared": False, "reason": f"declare check failed: {type(exc).__name__}"}
+    if declare and declare.get("planned"):
+        by_step.update(["declare"])
     report = {
         "bundle": str(bundle),
         "applied": False,
@@ -1485,6 +1630,8 @@ def run(bundle: Path, *, apply: bool, steps=STEPS, actor_map=None, now=None, fau
         "changes": changed,
         "holds": held,
     }
+    if declare is not None:
+        report["declare"] = {k: v for k, v in declare.items() if k != "planned"}
     if first:
         report["quick"] = True
         return report
