@@ -22,6 +22,13 @@
   flow-style root untouched, writes `okf_version: "0.2"` on a folder that
   already holds notes (so hooks still find it), and ignores dot folders
   such as `.github` when it checks for notes.
+  Review 3 fixes: the W119 check resolves the bundle path first, so a
+  relative or symlinked `--bundle` is counted. `declare` waits until a run
+  changes no other file, so the validator reads repaired files from disk:
+  a bundle that needs repairs declares on its second `apply`. It also
+  refuses while the validator reports E002 or the root has no `license`.
+  `init-bundle` reparses before it writes, so it never adds keys after a
+  YAML `...` end marker, and it fills an empty root block.
 
 ## 0.4.0 (2026-12-08)
 

@@ -810,12 +810,23 @@ def cmd_init(args) -> int:
                    if k not in meta}
         bounds = _frontmatter_bounds(text)
         block = text[bounds[0]:bounds[1]] if bounds else ""
-        plain = bool(re.match(r"[A-Za-z_]", block.lstrip())) and "\r" not in text
+        # An empty block takes new keys too (#368 review 3, low).
+        plain = (not block.strip() or bool(re.match(r"[A-Za-z_]", block.lstrip()))) and "\r" not in text
         if missing and bounds and plain:
             added = dump_frontmatter(missing).strip().split("\n")[1:-1]
             insert = bounds[1]
             prefix = "" if text[:insert].endswith("\n") else "\n"
-            root.write_bytes((text[:insert] + prefix + "\n".join(added) + "\n" + text[insert:]).encode("utf-8"))
+            new_text = text[:insert] + prefix + "\n".join(added) + "\n" + text[insert:]
+            # Reparse before writing: lines after a YAML "..." end marker, or any
+            # other surprise, must not reach disk (#368 review 3, medium).
+            try:
+                after, after_body = parse_frontmatter(new_text)
+            except FrontmatterError:
+                after, after_body = None, None
+            if after == dict(meta, **missing) and after_body == _body:
+                root.write_bytes(new_text.encode("utf-8"))
+            else:
+                note = "adding title or description would change more than those keys; left as is"
         elif missing:
             note = "the root index.md frontmatter is not a plain key list; left as is"
     else:

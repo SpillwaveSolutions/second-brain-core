@@ -145,6 +145,24 @@ class Writers(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertEqual(root.read_bytes(), odd.encode())
 
+    def test_368_review3_init_never_writes_after_a_yaml_end_marker(self):
+        root = self.bundle / "index.md"
+        text = '---\nokf_version: "0.2"\ntitle: Mine\n...\n---\n\n# Mine\n'
+        root.write_text(text)
+        r = cli("init-bundle", "--bundle", str(self.bundle), "--title", "Other")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(root.read_text(), text)
+        self.assertIn("left as is", json.loads(r.stdout)["note"])
+
+    def test_368_review3_init_fills_an_empty_root_block(self):
+        root = self.bundle / "index.md"
+        root.write_text("---\n---\n\n# Mine\n")
+        r = cli("init-bundle", "--bundle", str(self.bundle), "--title", "Other")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        meta, body = parse_frontmatter(root.read_text())
+        self.assertEqual((meta["title"], meta["description"]), ("Other", "Other"))
+        self.assertIn("# Mine", body)
+
     def test_368_review_license_must_be_spdx(self):
         d = Path(self.tmp.name) / "lic"
         r = cli("init-bundle", "--bundle", str(d), "--title", "L", "--license", "my own terms")

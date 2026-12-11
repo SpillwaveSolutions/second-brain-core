@@ -316,7 +316,7 @@ class TestBundleRun(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         b = self.tmp / "knowledge"
         (b / "concepts").mkdir(parents=True)
-        (b / "index.md").write_text('---\nokf_version: "0.2"\ntitle: B\n---\n\n# B\n')
+        (b / "index.md").write_text('---\nokf_version: "0.2"\ntitle: B\nlicense: MIT\n---\n\n# B\n')
         (b / "concepts" / "index.md").write_text("---\ntype: Index\ntitle: concepts\n---\n\n# concepts\n")
         (b / "log.md").write_text("# Log\n\n- 2026-01-02: two\n- 2026-01-01: one\n")
         (b / "concepts" / "a.md").write_text(
@@ -341,10 +341,16 @@ class TestBundleRun(unittest.TestCase):
         self.assertEqual(plan.returncode, 0, plan.stdout)
         self.assertEqual({p: p.read_bytes() for p in self.bundle.rglob("*.md")}, before, "plan must not write")
         report = json.loads(plan.stdout)
-        self.assertEqual(report["by_step"], {"declare": 1, "edges": 1, "index": 1, "log": 1, "trust": 2, "yaml": 1})
+        self.assertEqual(report["by_step"], {"edges": 1, "index": 1, "log": 1, "trust": 2, "yaml": 1})
+        self.assertIn("run apply again", report["declare"]["reason"])
         applied = self.cli("apply")
         self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
         self.assertTrue(json.loads(applied.stdout)["retrieval_check"]["ok"])
+        self.assertNotIn('okf_version: "0.3"', (self.bundle / "index.md").read_text())
+        self.assertEqual(self.cli("detect").returncode, 10)  # the declaration is still on offer
+        second = self.cli("apply")  # repaired files are on disk, so the validator sees them now
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        self.assertEqual(json.loads(second.stdout)["by_step"], {"declare": 1})
         self.assertEqual(self.cli("detect").returncode, 0)
         self.assertFalse(list(self.bundle.rglob("*.tmp")))
         self.assertIn('okf_version: "0.3"\n', (self.bundle / "index.md").read_text())
@@ -365,6 +371,7 @@ class TestBundleRun(unittest.TestCase):
         root.write_text('---\nokf_version: "0.2"\ntitle: T\ndescription: D\nlicense: MIT\n'
                         'timestamp: "2026-01-01T00:00:00Z"\nx-team-note: keep\n---\n\n# T\n\nBody kept.\n')
         m.run(self.bundle, apply=True, now=NOW)
+        m.run(self.bundle, apply=True, now=NOW)
         self.assertEqual(root.read_text(), '---\nokf_version: "0.3"\ntitle: T\ndescription: D\nlicense: MIT\n'
                          'timestamp: "2026-01-01T00:00:00Z"\nx-team-note: keep\n---\n\n# T\n\nBody kept.\n')
 
@@ -378,6 +385,7 @@ class TestBundleRun(unittest.TestCase):
         self.assertNotIn('okf_version: "0.3"', (self.bundle / "index.md").read_text(), r.stdout)
 
     def test_368_review_h1_quick_detect_offers_the_declaration(self):
+        m.run(self.bundle, apply=True, now=NOW)
         m.run(self.bundle, apply=True, now=NOW)
         root = self.bundle / "index.md"
         root.write_text(root.read_text().replace('okf_version: "0.3"', 'okf_version: "0.2"'))
@@ -406,7 +414,8 @@ class TestBundleRun(unittest.TestCase):
 
     def test_368_review_unquoted_version_is_quoted(self):
         root = self.bundle / "index.md"
-        root.write_text("---\nokf_version: 0.3\ntitle: T\n---\n\n# T\n")
+        root.write_text("---\nokf_version: 0.3\ntitle: T\nlicense: MIT\n---\n\n# T\n")
+        m.run(self.bundle, apply=True, now=NOW)
         m.run(self.bundle, apply=True, now=NOW)
         self.assertIn('okf_version: "0.3"\n', root.read_text())
 
@@ -415,6 +424,7 @@ class TestBundleRun(unittest.TestCase):
         (self.bundle / "docs" / "data.txt").write_text("x\n")
         (self.bundle / "concepts" / "r.md").write_text(
             '---\ntype: Concept\ntitle: R\nresource: docs/data.txt\n---\n\n# R\n')
+        m.run(self.bundle, apply=True, now=NOW)
         report = m.run(self.bundle, apply=True, now=NOW)
         self.assertFalse(report["declare"]["declared"])
         self.assertIn("W119", report["declare"]["reason"])
@@ -425,7 +435,52 @@ class TestBundleRun(unittest.TestCase):
         root.write_text('---\nokf_version: "0.2"\ntitle: T\nx-date: 2026-02-30\n---\n\n# T\n')
         for first in (False, True):
             report = m.run(self.bundle, apply=False, now=NOW, first=first)
-            self.assertIn("declare", report if not first or not report["changed"] else {"declare": 1})
+            if "declare" in report:  # a quick check that stopped early never reaches the declaration
+                self.assertFalse(report["declare"].get("reason", "").startswith("declare check failed"),
+                                 report["declare"])
+        # Once the other files are written, the full check must reach the root and report a real reason.
+        m.run(self.bundle, apply=True, now=NOW)
+        report = m.run(self.bundle, apply=False, now=NOW)
+        self.assertFalse(report["declare"].get("reason", "").startswith("declare check failed"), report["declare"])
+
+    def _bare_resource(self):
+        (self.bundle / "docs").mkdir()
+        (self.bundle / "docs" / "data.txt").write_text("x\n")
+
+    def test_368_review3_relative_and_symlinked_bundle_still_counts_w119(self):
+        self._bare_resource()
+        (self.bundle / "concepts" / "r.md").write_text(
+            '---\ntype: Concept\ntitle: R\nresource: docs/data.txt\n---\n\n# R\n')
+        m.run(self.bundle, apply=True, now=NOW)  # repair everything else first
+        link = self.tmp / "link"
+        link.symlink_to(self.bundle)
+        self.assertEqual(m._fallback_paths(link)["W119"], 1)
+        r = subprocess.run([sys.executable, str(SCRIPT), "apply", "--bundle", "knowledge", "--now", NOW],
+                           capture_output=True, text=True, cwd=self.tmp)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("W119", json.loads(r.stdout)["declare"]["reason"])
+        self.assertNotIn('okf_version: "0.3"', (self.bundle / "index.md").read_text())
+
+    def test_368_review3_repaired_file_is_checked_before_declaring(self):
+        self._bare_resource()
+        (self.bundle / "concepts" / "r.md").write_text(
+            '---\ntype: Concept\ntitle: R\nauthor: Grok Bot: X\nresource: docs/data.txt\n---\n\n# R\n')
+        first = m.run(self.bundle, apply=True, now=NOW)  # repairs the YAML, never declares in the same run
+        self.assertFalse(first["declare"]["declared"])
+        self.assertNotIn('okf_version: "0.3"', (self.bundle / "index.md").read_text())
+        second = m.run(self.bundle, apply=True, now=NOW)  # now the bare resource is visible
+        self.assertFalse(second["declare"]["declared"])
+        self.assertIn("W119", second["declare"]["reason"])
+        self.assertNotIn('okf_version: "0.3"', (self.bundle / "index.md").read_text())
+
+    def test_368_review3_root_without_license_is_not_declared(self):
+        root = self.bundle / "index.md"
+        root.write_text('---\nokf_version: "0.2"\ntitle: B\n---\n\n# B\n')
+        m.run(self.bundle, apply=True, now=NOW)
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertFalse(report["declare"]["declared"])
+        self.assertIn("license", report["declare"]["reason"])
+        self.assertNotIn('okf_version: "0.3"', root.read_text())
 
     def test_368_unknown_version_is_left_alone(self):
         root = self.bundle / "index.md"
