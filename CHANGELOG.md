@@ -29,6 +29,11 @@
   refuses while the validator reports E002 or the root has no `license`.
   `init-bundle` reparses before it writes, so it never adds keys after a
   YAML `...` end marker, and it fills an empty root block.
+  Review 4 fixes: `declare` refuses while any file opens its frontmatter
+  with a `---` line that has trailing blanks (the OKF validator does not
+  read that as frontmatter, so it could hide a bare path or leave the root
+  at W125), requires an SPDX license id, and keeps an inline comment on
+  the `okf_version` line. `detect` reports why it did not declare.
 
 ## 0.4.0 (2026-12-08)
 

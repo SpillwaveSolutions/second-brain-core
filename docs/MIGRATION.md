@@ -50,7 +50,9 @@ other file reports restored, delete `.okf-migrate-journal` by hand. A
 leftover temp file is deleted only when its bytes are the
 run's new bytes; any other file at that name is left alone. A run killed
 before the manifest was published replaced nothing, so `recover` just
-removes the partial journal. A second `apply` changes nothing, and still
+removes the partial journal. A second `apply` changes nothing except the
+root declaration, which waits for a run where no other file changes (see
+the `declare` step), and still
 reports `retrieval_check.recall_ready`. One `apply` or `recover` runs per
 bundle at a time (`.okf-migrate.lock`), and every written file must pass the
 canonical reader; `apply` exits 1 when files are held or recall cannot read
@@ -65,7 +67,7 @@ the whole bundle.
 | `log` | #364 | `log.md` loses its frontmatter and gets `## YYYY-MM-DD` headings, newest first. Text before the first entry stays under the title. A log with a code fence, any HTML block, comment, CDATA or tag line, unindented undated text after a dated entry, line breaks other than `\n`, or entries before its first dated heading, is held. When the sort moves entries, their original positions are listed (`_order`). Headings the step made up are listed in the legacy comment, also on logs with no frontmatter. |
 | `trust` | #365 | `timestamp` and `author` become `generated: {by, at}`. `verified: true` becomes a current event by `okf-migrate/0.3`, so readers report it as machine-confirmed. `verified: false` and boolean `generated` leave no event. |
 | `lifecycle` | #366 | `status` becomes `draft`, `stable` or `deprecated` (OKF v0.3 section 5.4). The old word stays verbatim under `x-rkc-review` for `/research/` nodes and `x-sbc-record` elsewhere. A workflow word with no mapping (`open`, `done`, `published`) becomes `stable`, because the old readers treated it as current; it is kept the same way and counted in `unmapped_status`, so a checker can offer a ticket. A deprecated node named by exactly one inbound `supersedes` edge gets `superseded_by`. `truth_state: superseded` moves under `x-sbc-legacy` once `superseded_by` says the same. |
-| `declare` | #368 | The root `index.md` declares `okf_version: "0.3"` (OKF v0.3 section 8.1), but only when no file is held, no other file changes in the same run, the root has a `license`, and the OKF validator finds no W119 (v0.2 root fallback) and no E002 (unparsed frontmatter), because the declaration is a promise about every file. A bundle that needs repairs therefore declares on the second `apply`, after the repaired files are on disk. Only the `okf_version` line changes. An unknown version is left alone. The report says why a bundle was not declared. |
+| `declare` | #368 | The root `index.md` declares `okf_version: "0.3"` (OKF v0.3 section 8.1), but only when no file is held, no other file changes in the same run, the root `license` is an SPDX id, the OKF validator finds no W119 (v0.2 root fallback) and no E002 (unparsed frontmatter), and the validator reads every file's frontmatter where the migration does (an opening `---` with trailing blanks is refused), because the declaration is a promise about every file. A bundle that needs repairs therefore declares on the second `apply`, after the repaired files are on disk. Only the `okf_version` value changes; an inline comment on that line stays. An unknown version is left alone. The report says why a bundle was not declared. |
 | `edges` | #369 | Each `links` entry gets both `target` and `to` (same value) for one release. Every in-bundle edge that the body does not link yet gets a plain body link under `## Related`, so OKF-only readers see it. Lines are only added. An entry whose `target` and `to` disagree is held. |
 
 Pick steps with `--steps yaml,index`. The default runs all seven. `declare` runs only in a full run, never with a `--steps` subset.

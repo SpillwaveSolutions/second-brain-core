@@ -432,7 +432,7 @@ class TestBundleRun(unittest.TestCase):
 
     def test_368_review2_odd_root_dates_never_crash(self):
         root = self.bundle / "index.md"
-        root.write_text('---\nokf_version: "0.2"\ntitle: T\nx-date: 2026-02-30\n---\n\n# T\n')
+        root.write_text('---\nokf_version: "0.2"\ntitle: T\nlicense: MIT\nx-date: 2026-02-30\n---\n\n# T\n')
         for first in (False, True):
             report = m.run(self.bundle, apply=False, now=NOW, first=first)
             if "declare" in report:  # a quick check that stopped early never reaches the declaration
@@ -442,6 +442,8 @@ class TestBundleRun(unittest.TestCase):
         m.run(self.bundle, apply=True, now=NOW)
         report = m.run(self.bundle, apply=False, now=NOW)
         self.assertFalse(report["declare"].get("reason", "").startswith("declare check failed"), report["declare"])
+        # With the license in place the run reaches the validator: either it declares, or it names why.
+        self.assertTrue(report["declare"].get("declared") or report["declare"]["reason"], report["declare"])
 
     def _bare_resource(self):
         (self.bundle / "docs").mkdir()
@@ -481,6 +483,62 @@ class TestBundleRun(unittest.TestCase):
         self.assertFalse(report["declare"]["declared"])
         self.assertIn("license", report["declare"]["reason"])
         self.assertNotIn('okf_version: "0.3"', root.read_text())
+
+    def _settled(self):
+        m.run(self.bundle, apply=True, now=NOW)  # repairs land first; the declaration waits for the next run
+
+    def test_368_review4_root_fence_with_trailing_blank_is_not_declared(self):
+        self._settled()
+        root = self.bundle / "index.md"
+        root.write_text(root.read_text().replace("---\n", "--- \n", 1))
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertFalse(report["declare"]["declared"])
+        self.assertIn("trailing blanks", report["declare"]["reason"])
+        self.assertNotIn('okf_version: "0.3"', root.read_text())
+
+    def test_368_review4_note_fence_hides_no_bare_path(self):
+        self._settled()
+        self._bare_resource()
+        (self.bundle / "concepts" / "r.md").write_text(
+            '--- \ntype: Concept\ntitle: R\nresource: docs/data.txt\n---\n\n# R\n')
+        m.run(self.bundle, apply=True, now=NOW)
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertFalse(report["declare"]["declared"])
+        self.assertIn("trailing blanks", report["declare"]["reason"])
+        self.assertNotIn('okf_version: "0.3"', (self.bundle / "index.md").read_text())
+
+    def test_368_review4_e002_blocks_the_declaration(self):
+        self._settled()
+        real = m._fallback_paths
+        try:
+            m._fallback_paths = lambda bundle: {"W119": 0, "E002": 2, "fence": 0}
+            report = m.run(self.bundle, apply=True, now=NOW)
+        finally:
+            m._fallback_paths = real
+        self.assertFalse(report["declare"]["declared"])
+        self.assertIn("E002", report["declare"]["reason"])
+
+    def test_368_review4_license_must_be_spdx_and_comment_is_kept(self):
+        self._settled()
+        root = self.bundle / "index.md"
+        root.write_text('---\nokf_version: "0.2"  # raised by okf_migrate\ntitle: B\nlicense: my own terms\n---\n\n# B\n')
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertFalse(report["declare"]["declared"])
+        self.assertIn("license", report["declare"]["reason"])
+        root.write_text(root.read_text().replace("license: my own terms", "license: MIT"))
+        report = m.run(self.bundle, apply=True, now=NOW)
+        self.assertTrue(report["declare"]["declared"], report["declare"])
+        self.assertIn('okf_version: "0.3"  # raised by okf_migrate\n', root.read_text())
+
+    def test_368_review4_quick_detect_reports_why_it_did_not_declare(self):
+        self._settled()
+        root = self.bundle / "index.md"
+        root.write_text(root.read_text().replace("license: MIT\n", ""))
+        r = subprocess.run([sys.executable, str(SCRIPT), "detect", "--quick", "--bundle", str(self.bundle),
+                            "--now", NOW], capture_output=True, text=True)
+        out = json.loads(r.stdout)
+        self.assertFalse(out["declare"]["declared"])
+        self.assertIn("license", out["declare"]["reason"])
 
     def test_368_unknown_version_is_left_alone(self):
         root = self.bundle / "index.md"
