@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+## 0.4.1 (2026-12-16)
+
+OKF v0.3 declaration release. What changes for you:
+
+- **New bundles say they are OKF v0.3.** `init-bundle` writes a root
+  `index.md` with `okf_version: "0.3"` and an SPDX `license` (MIT unless you
+  pass `--license`).
+- **Your existing root stays yours.** On an existing bundle `init-bundle`
+  adds only a missing `title` or `description`, never rewrites the body or
+  links, and never raises the version. A folder that already holds notes
+  gets `"0.2"` until it is migrated.
+- **The migration finishes by declaring v0.3.** A full `okf_migrate.py`
+  run adds a `declare` step that sets the root to `"0.3"` only once nothing
+  is held and the validator agrees, so a bundle that needs repairs declares
+  on its second `apply`.
+- **The startup check tells you why.** `detect --quick` offers the
+  declaration to a bundle an earlier release migrated, and reports the
+  reason when it does not declare.
+- **The sample bundle declares `"0.3"`** with an MIT license.
+
+### Methodology
+
+- **Tests.** The #368 commits add 25 unit tests in
+  `tests/test_okf_migrate.py` and `tests/test_trust_v03.py`. They cover held
+  files, step subsets, W119 fallback paths, E002, relative and symlinked
+  bundles, unusual or empty root blocks, YAML end markers, CRLF roots,
+  frontmatter fences with trailing blanks, SPDX license checks, and
+  byte-for-byte preservation of root bodies and links.
+- **CI.** Each change passed the repo CI: script compile, the full unit
+  suite, sample-bundle validation, the extension-key policy check, and the
+  OKF conformance check (the vendored OKF v0.3 validator run against
+  `sample-knowledge` with `okf-baseline.json`).
+- **Four review rounds on planning-board #368.** Each round's findings were
+  fixed in their own commit (see the review notes below) before the next
+  round. No scores were recorded for these rounds.
+- **Model spend.** No model run was part of testing; the checks are
+  deterministic.
+- **Shared files changed:** `scripts/okf_migrate.py` and
+  `scripts/sbc_common.py` (plus `docs/MIGRATION.md`).
+
+### Details
+
 - Declare OKF v0.3 (planning-board #368). `init-bundle` writes a new root
   `index.md` with `okf_version: "0.3"` and `license: MIT` (`--license` to
   change it). On an existing bundle it keeps the root frontmatter and body
